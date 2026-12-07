@@ -1,71 +1,90 @@
 locals {
-  key_vault_cert_reg_vaults = {
-    for kv_key, kv in var.key_vaults :
-    kv_key => kv
-    if contains(kv.provider_access, "Microsoft.Azure.CertificateRegistration")
+  key_vaults = var.key_vaults != null ? var.key_vaults : {}
+
+  # Key vault ID per key; other resources store secrets with `key_vault_key` (or `key_vault_id` for an existing vault)
+  key_vault_ids   = { for k, v in azurerm_key_vault.this : k => v.id }
+  key_vault_names = { for k, v in azurerm_key_vault.this : k => v.name }
+
+  # Friendly names for Microsoft first-party service principals, mapped to their
+  # application (client) IDs. Client IDs are the same in every tenant, object IDs are not.
+  key_vault_provider_aliases = {
+    "Microsoft Azure App Service"             = "abfa0a7c-a6b6-4736-8310-5855508787cd"
+    "Microsoft Azure WebSites"                = "abfa0a7c-a6b6-4736-8310-5855508787cd"
+    "Microsoft.Azure.CertificateRegistration" = "f3c21649-0979-4721-ac85-b0216b2cf413"
+    "Microsoft.AzureFrontDoor-Cdn"            = "205478c0-bd83-4e1b-a9d6-db63a3e1e1c8"
   }
 
-  key_vault_app_service_vaults = {
-    for kv_key, kv in var.key_vaults :
-    kv_key => kv
-    if contains(kv.provider_access, "Microsoft Azure WebSites")
-  }
+  key_vault_provider_access = merge([
+    for kv_key, kv in local.key_vaults : {
+      for provider in coalesce(kv.provider_access, []) :
+      "${kv_key}/${provider}" => {
+        kv_key    = kv_key
+        client_id = lookup(local.key_vault_provider_aliases, provider, can(regex(local.guid_regex, provider)) ? provider : null)
+        name      = lookup(local.key_vault_provider_aliases, provider, null) == null && !can(regex(local.guid_regex, provider)) ? provider : null
+      }
+    }
+  ]...)
 
-  key_vault_front_door_vaults = {
-    for kv_key, kv in var.key_vaults :
-    kv_key => kv
-    if contains(kv.provider_access, "Microsoft.AzureFrontDoor-Cdn")
-  }
+  key_vault_secrets = merge([
+    for kv_key, kv in local.key_vaults : {
+      for secret_key, secret in coalesce(kv.random_secrets, {}) :
+      "${kv_key}/${secret_key}" => {
+        kv_key     = kv_key
+        secret_key = secret_key
+        config     = secret
+      }
+    }
+  ]...)
 
-  kv_secrets_flat = {
-    for item in flatten([
-      for kv_key, kv in var.key_vaults : [
-        for secret_key, secret in coalesce(kv.random_secrets, {}) : {
-          key        = "${kv_key}__${secret_key}"
-          kv_key     = kv_key
-          secret_key = secret_key
-          config     = secret
+  key_vault_role_assignments = merge([
+    for kv_key, kv in local.key_vaults : merge([
+      for kind in ["users", "groups", "service_principals"] : merge([
+        for principal, roles in coalesce(try(kv.iam[kind], null), {}) : {
+          for role in toset(roles) :
+          "${kv_key}/${kind}/${principal}/${role}" => {
+            kv_key    = kv_key
+            kind      = kind
+            principal = principal
+            role      = role
+          }
         }
-      ]
-    ]) : item.key => item
-  }
+      ]...)
+    ]...)
+  ]...)
 }
 
 resource "azurerm_key_vault" "this" {
-  for_each = var.key_vaults
+  for_each = local.key_vaults
 
-  name                          = each.value.name != null ? each.value.name : substr(lower(replace("${var.project_name}-${each.key}-kv-${var.environment}-${local.location_abbreviation}", "_", "-")), 0, 24)
+  name                          = each.value.name != null ? each.value.name : substr(lower(replace("${local.project_short_name}-${each.key}-kv-${var.environment}-${local.location_abbreviation}", "_", "-")), 0, 24)
   resource_group_name           = coalesce(each.value.resource_group_name, azurerm_resource_group.this.name)
   location                      = coalesce(each.value.location, azurerm_resource_group.this.location)
   tenant_id                     = data.azurerm_client_config.current.tenant_id
   sku_name                      = each.value.sku_name
-  public_network_access_enabled = each.value.public_network_access_enabled != null ? each.value.public_network_access_enabled : null
+  public_network_access_enabled = each.value.public_network_access_enabled
   rbac_authorization_enabled    = true
-
-  soft_delete_retention_days = each.value.soft_delete_retention_days
-
-  purge_protection_enabled = false
-  #enabled_for_disk_encryption = true
+  soft_delete_retention_days    = each.value.soft_delete_retention_days
+  purge_protection_enabled      = each.value.purge_protection_enabled
 
   network_acls {
     bypass         = each.value.network_bypass
     default_action = each.value.network_default_action
     ip_rules       = coalesce(each.value.ip_rules, [])
-    # virtual_network_subnet_ids = each.value.subnet_id != null ? [each.value.subnet_id] : (
-    #   each.value.subnet_key != null ? [
-    #     azurerm_subnet.vnet_subnets[each.value.subnet_key].id
-    #   ] : []
-    # )
+    # Subnets need the Microsoft.KeyVault service endpoint
+    virtual_network_subnet_ids = concat(
+      coalesce(each.value.subnet_ids, []),
+      [for k in coalesce(each.value.subnet_keys, []) : local.subnet_ids[k]]
+    )
   }
 
   tags = merge(
     local.common_tags,
-    each.value.tags != null ? each.value.tags : {}
+    coalesce(each.value.tags, {})
   )
 }
 
 resource "random_password" "kv_secrets" {
-  for_each = local.kv_secrets_flat
+  for_each = local.key_vault_secrets
 
   length           = each.value.config.length
   lower            = each.value.config.lower
@@ -76,131 +95,46 @@ resource "random_password" "kv_secrets" {
   min_upper        = each.value.config.min_upper
   min_numeric      = each.value.config.min_numeric
   min_special      = each.value.config.min_special
-  override_special = try(each.value.config.override_special, null)
+  override_special = each.value.config.override_special
 }
 
 resource "azurerm_key_vault_secret" "random" {
-  for_each = local.kv_secrets_flat
+  for_each = local.key_vault_secrets
 
   name         = each.value.secret_key
   value        = random_password.kv_secrets[each.key].result
   key_vault_id = azurerm_key_vault.this[each.value.kv_key].id
+
+  tags = local.common_tags
+
+  # Data-plane writes and deletes need RBAC on the vault; keep the role
+  # assignments alive until the secrets are gone on destroy.
+  depends_on = [
+    azurerm_role_assignment.key_vault,
+    azurerm_role_assignment.key_vault_provider_access,
+  ]
 }
 
-# Microsoft.Azure.CertificateRegistration in reality, the same to trigger
-resource "azurerm_role_assignment" "cert_registration" {
-  for_each = local.key_vault_cert_reg_vaults
+# Microsoft first-party service principals, looked up by client ID (or display name) per tenant
+data "azuread_service_principal" "key_vault_provider_access" {
+  for_each = local.key_vault_provider_access
 
-  scope                = azurerm_key_vault.this[each.key].id
-  role_definition_name = "Key Vault Secrets Officer"
-  principal_id         = "00525208-fd21-4ef9-ab6d-bed669bf9bd3"
+  client_id    = each.value.client_id
+  display_name = each.value.name
 }
 
-# Microsoft Azure WebSites in reality, the same to trigger
-resource "azurerm_role_assignment" "app_service" {
-  for_each = local.key_vault_app_service_vaults
+resource "azurerm_role_assignment" "key_vault_provider_access" {
+  for_each = local.key_vault_provider_access
 
-  scope                = azurerm_key_vault.this[each.key].id
-  role_definition_name = "Key Vault Secrets Officer"
-  principal_id         = "dcc52a75-45aa-4567-a218-5d51f93f2409"
-}
-
-resource "azurerm_role_assignment" "front_door" {
-  for_each = local.key_vault_front_door_vaults
-
-  scope                = azurerm_key_vault.this[each.key].id
-  role_definition_name = "Key Vault Secrets Officer"
-  principal_id         = "6d82884c-070a-4d69-abb1-f4941fbe9efa"
-}
-
-# Fetch Azure AD users for Key Vault IAM
-data "azuread_user" "key_vault_users" {
-  for_each = toset(flatten([
-    for kv_key, kv in var.key_vaults :
-    keys(coalesce(try(kv.iam.users, null), {}))
-  ]))
-
-  user_principal_name = each.value
-}
-
-data "azuread_group" "key_vault_groups" {
-  for_each = toset(flatten([
-    for kv_key, kv in var.key_vaults :
-    keys(coalesce(try(kv.iam.groups, null), {}))
-  ]))
-
-  display_name = each.value
-}
-
-data "azuread_service_principal" "key_vault_spns" {
-  for_each = toset(flatten([
-    for kv_key, kv in var.key_vaults :
-    keys(coalesce(try(kv.iam.service_principals, null), {}))
-  ]))
-
-  display_name = each.value
-}
-
-# Now assign roles to users, groups, and service principals
-resource "azurerm_role_assignment" "key_vault_user_iam" {
-  for_each = merge([
-    for kv_key, kv in var.key_vaults : {
-      for item in flatten([
-        for username, roles in coalesce(try(kv.iam.users, null), {}) : [
-          for role in toset(roles) : {
-            key      = "${kv_key}__${username}__${role}"
-            username = username
-            role     = role
-            kv_key   = kv_key
-          }
-        ]
-      ]) : item.key => item
-    }
-  ]...)
-
-  role_definition_name = each.value.role
-  principal_id         = data.azuread_user.key_vault_users[each.value.username].object_id
   scope                = azurerm_key_vault.this[each.value.kv_key].id
+  role_definition_name = "Key Vault Secrets Officer"
+  principal_id         = data.azuread_service_principal.key_vault_provider_access[each.key].object_id
 }
 
-resource "azurerm_role_assignment" "key_vault_group_iam" {
-  for_each = merge([
-    for kv_key, kv in var.key_vaults : {
-      for item in flatten([
-        for groupname, roles in coalesce(try(kv.iam.groups, null), {}) : [
-          for role in toset(roles) : {
-            key       = "${kv_key}__${groupname}__${role}"
-            groupname = groupname
-            role      = role
-            kv_key    = kv_key
-          }
-        ]
-      ]) : item.key => item
-    }
-  ]...)
+resource "azurerm_role_assignment" "key_vault" {
+  for_each = local.key_vault_role_assignments
 
-  role_definition_name = each.value.role
-  principal_id         = data.azuread_group.key_vault_groups[each.value.groupname].object_id
   scope                = azurerm_key_vault.this[each.value.kv_key].id
-}
-
-resource "azurerm_role_assignment" "key_vault_spn_iam" {
-  for_each = merge([
-    for kv_key, kv in var.key_vaults : {
-      for item in flatten([
-        for spn, roles in coalesce(try(kv.iam.service_principals, null), {}) : [
-          for role in toset(roles) : {
-            key    = "${kv_key}__${spn}__${role}"
-            spn    = spn
-            role   = role
-            kv_key = kv_key
-          }
-        ]
-      ]) : item.key => item
-    }
-  ]...)
-
   role_definition_name = each.value.role
-  principal_id         = data.azuread_service_principal.key_vault_spns[each.value.spn].object_id
-  scope                = azurerm_key_vault.this[each.value.kv_key].id
+  principal_id         = local.principal_object_ids["${each.value.kind}/${each.value.principal}"]
 }

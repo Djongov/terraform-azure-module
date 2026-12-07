@@ -5,6 +5,7 @@ variable "project_name" {}
 variable "common_tags" {}
 variable "app_service_plans" {}
 variable "web_apps" {}
+variable "webapp_ssl_certificates" {}
 
 provider "azurerm" {
   features {}
@@ -20,6 +21,7 @@ module "linux_web_app" {
   project_name    = var.project_name
   common_tags     = var.common_tags
 
-  app_service_plans = var.app_service_plans
-  web_apps          = var.web_apps
+  app_service_plans       = var.app_service_plans
+  web_apps                = var.web_apps
+  webapp_ssl_certificates = var.webapp_ssl_certificates
 }

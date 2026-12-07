@@ -1,140 +1,178 @@
 locals {
-  # This is used to get the location abbreviation for app service plans, which may have different locations than the resource group
-  location_abbreviation_app_service_plan = var.app_service_plans != null ? {
-    for k, v in var.app_service_plans : k => lookup(local.location_abbreviations, coalesce(v.location, var.location), "")
-  } : {}
+  web_apps = var.web_apps != null ? var.web_apps : {}
 
+  # Only apps on Linux plans become azurerm_linux_web_app
+  linux_web_apps = {
+    for k, v in local.web_apps : k => v
+    if local.app_service_plans[v.app_service_plan].os_type == "Linux"
+  }
+
+  linux_web_app_system_identity = {
+    for k, v in local.linux_web_apps : k => v.identity != null && contains(["SystemAssigned", "SystemAssigned, UserAssigned"], try(v.identity.type, ""))
+  }
+
+  linux_web_apps_github = {
+    for k, v in local.linux_web_apps : k => v
+    if v.source_control != null && try(v.source_control.type, null) == "GitHub"
+  }
+
+  # ---------------- Container registry ----------------
+  # Apps whose image registry is known: a registry from this module (container_registry_key) or an existing one (acr_id).
+  # for_each filters test the caller's keys/IDs; the module registry's ID is only known after apply.
+  linux_web_apps_with_registry = {
+    for k, v in local.linux_web_apps : k => v
+    if v.application_stack.container_registry_key != null || v.application_stack.acr_id != null
+  }
+
+  linux_web_app_registry_ids = {
+    for k, v in local.linux_web_apps_with_registry :
+    k => v.application_stack.container_registry_key != null ? local.container_registry_ids[v.application_stack.container_registry_key] : v.application_stack.acr_id
+  }
+
+  # Webhooks can only be created in the registry's subscription: skipped when acr_location marks a registry elsewhere
+  linux_web_apps_with_webhook = {
+    for k, v in local.linux_web_apps_with_registry : k => v
+    if v.application_stack.continuous_deployment == true && (v.application_stack.container_registry_key != null || v.application_stack.acr_location == null)
+  }
+
+  # Existing registries read back for their location
+  linux_web_apps_with_existing_registry_webhook = {
+    for k, v in local.linux_web_apps_with_webhook : k => v if v.application_stack.container_registry_key == null
+  }
+
+  # ---------------- Application Insights ----------------
+  app_service_existing_application_insights_ids = toset(compact(concat(
+    [for v in values(local.web_apps) : v.application_insights_id],
+    [for v in values(local.function_apps) : v.application_insights_id],
+  )))
+
+  # ---------------- Diagnostic settings ----------------
   app_service_webapp_diagnostic_settings = merge([
-    for web_app_key, web_app_value in var.web_apps != null ? var.web_apps : {} : {
-      for diag_key, diag in web_app_value.diagnostic_settings != null ? web_app_value.diagnostic_settings : {} :
+    for web_app_key, web_app_value in local.linux_web_apps : {
+      for diag_key, diag in coalesce(web_app_value.diagnostic_settings, {}) :
       "${web_app_key}-${diag_key}" => {
         web_app                        = web_app_key
         key                            = diag_key
         name                           = diag.name
+        log_analytics_workspace_key    = diag.log_analytics_workspace_key
         log_analytics_workspace_id     = diag.log_analytics_workspace_id
         storage_account_id             = diag.storage_account_id
         eventhub_namespace             = diag.eventhub_namespace
         eventhub_authorization_rule_id = diag.eventhub_authorization_rule_id
         log_categories                 = diag.log_categories
       }
+      if diag.log_analytics_workspace_key != null || diag.log_analytics_workspace_id != null || diag.storage_account_id != null || diag.eventhub_authorization_rule_id != null
     }
   ]...)
 
-  linux_web_apps_with_domains = var.app_service_plans != null ? flatten([
-    for k, v in(var.web_apps != null ? var.web_apps : {}) : [
-      for domain, settings in(v["custom_domains"] != null ? v["custom_domains"] : {}) : {
-        app_key               = k
-        app_service_plan      = v.app_service_plan
-        domain                = domain
-        key_vault_certificate = lookup(settings, "key_vault_certificate", null)
-      }
-    ] if v["custom_domains"] != null && lookup(var.app_service_plans, v.app_service_plan, null) != null && var.app_service_plans[v.app_service_plan].os_type == "Linux"
-  ]) : []
+  # ---------------- Certificates and custom domains ----------------
+  webapp_ssl_certificate_locations = try(var.webapp_ssl_certificates.locations, null) != null ? var.webapp_ssl_certificates.locations : {}
 
-  # Filter for var.webapp_ssl_certificates and make a map of certificates that need to be pulled from key vault
-  key_vault_certificates = var.webapp_ssl_certificates != null ? tomap({
-    for kv in flatten([
-      for location, certs in var.webapp_ssl_certificates.locations : [
-        for cert_name, cert_details in certs : {
-          key = "${location}.${cert_name}"
-          value = merge(
-            cert_details,
-            {
-              location = location,
-              key      = cert_name,
-              provider = lookup(cert_details, "provider", null)
-              name     = lookup(cert_details, "name", null)
-            }
+  # "<location>.<certificate key>" => certificate settings
+  key_vault_certificates = merge([
+    for location, certs in local.webapp_ssl_certificate_locations : {
+      for cert_key, cert in certs : "${location}.${cert_key}" => {
+        location         = location
+        key              = cert_key
+        name             = cert.name
+        secret_name      = cert.secret_name
+        certificate_name = cert.certificate_name
+        key_vault_id     = cert.key_vault_key != null ? local.key_vault_ids[cert.key_vault_key] : cert.key_vault_id
+        tags             = cert.tags
+      }
+    }
+  ]...)
+
+  # Certificate key => full keys, for custom domains that only give the certificate key
+  key_vault_certificate_keys_by_name = { for k, v in local.key_vault_certificates : v.key => k... }
+
+  linux_web_apps_with_domains = flatten([
+    for k, v in local.linux_web_apps : [
+      for domain, settings in coalesce(v.custom_domains, {}) : {
+        app_key                         = k
+        app_service_plan                = v.app_service_plan
+        domain                          = domain
+        key_vault_certificate           = settings.key_vault_certificate
+        app_service_managed_certificate = settings.app_service_managed_certificate == true
+        # Resolve the certificate: an explicit "<location>.<key>", else the certificate in the app's location, else the only one with that key
+        certificate_full_key = settings.key_vault_certificate == null ? null : (
+          contains(keys(local.key_vault_certificates), settings.key_vault_certificate) ? settings.key_vault_certificate : (
+            contains(keys(local.key_vault_certificates), "${local.app_service_plan_locations[v.app_service_plan]}.${settings.key_vault_certificate}")
+            ? "${local.app_service_plan_locations[v.app_service_plan]}.${settings.key_vault_certificate}"
+            : try(local.key_vault_certificate_keys_by_name[settings.key_vault_certificate][0], null)
+          )
+        )
+      }
+    ]
+  ])
+
+  linux_web_apps_with_key_vault_certificates = [
+    for item in local.linux_web_apps_with_domains : merge(item, {
+      secret_name      = local.key_vault_certificates[item.certificate_full_key].secret_name
+      certificate_name = local.key_vault_certificates[item.certificate_full_key].certificate_name
+    })
+    if !item.app_service_managed_certificate && item.certificate_full_key != null
+  ]
+
+  # ---------------- Key vault references ----------------
+  app_settings_from_kv_resolved = {
+    for app_name, app in local.linux_web_apps :
+    app_name => merge([
+      for kv_ref_key, kv_ref in app.app_settings_from_key_vault : merge(
+        {
+          for envvar, secret_name in kv_ref.app_settings :
+          envvar => "@Microsoft.KeyVault(VaultName=${kv_ref.key_vault_key != null ? local.key_vault_names[kv_ref.key_vault_key] : reverse(split("/", trimsuffix(kv_ref.key_vault_id, "/")))[0]};SecretName=${secret_name})"
+        },
+        {
+          for envvar, secret in kv_ref.secrets :
+          envvar => format(
+            "@Microsoft.KeyVault(VaultName=%s;SecretName=%s%s)",
+            kv_ref.key_vault_key != null ? local.key_vault_names[kv_ref.key_vault_key] : reverse(split("/", trimsuffix(kv_ref.key_vault_id, "/")))[0],
+            secret.name,
+            # Version-less references float to the latest version
+            secret.version != null && secret.version != "" ? ";SecretVersion=${secret.version}" : ""
           )
         }
-      ]
-    ]) : kv.key => kv.value
-  }) : {}
-
-  # Secondary lookup by cert_name only (for use in custom_domains where only the cert name is given)
-  key_vault_certificates_by_name = {
-    for k, v in local.key_vault_certificates : v.key => v
+      )
+    ]...)
   }
 
-  # # Filter for Linux web apps with key vault certificates with certificate_name not null
-  linux_web_apps_with_key_vault_certificates = var.web_apps != null && var.app_service_plans != null ? flatten([
-    for app_key, app_value in var.web_apps : [
-      for domain, domain_settings in(app_value.custom_domains != null ? app_value.custom_domains : {}) : {
-        app_key          = app_key
-        domain           = domain
-        app_service_plan = app_value.app_service_plan
-        ssl_certificate  = domain_settings
-        provider = lookup(
-          try(local.key_vault_certificates_by_name[domain_settings.key_vault_certificate], {}),
-          "provider",
-          null
-        )
-        secret_name = lookup(
-          try(local.key_vault_certificates_by_name[domain_settings.key_vault_certificate], {}),
-          "secret_name",
-          null
-        )
-        certificate_name = lookup(
-          try(local.key_vault_certificates_by_name[domain_settings.key_vault_certificate], {}),
-          "certificate_name",
-          null
-        )
-        certificate_full_key = try(
-          local.key_vault_certificates_by_name[domain_settings.key_vault_certificate] != null
-          ? "${local.key_vault_certificates_by_name[domain_settings.key_vault_certificate].location}.${domain_settings.key_vault_certificate}"
-          : null,
-          null
-        )
-      }
-      if(
-        domain_settings.app_service_managed_certificate == null &&
-        domain_settings.key_vault_certificate != null &&
-        lookup(var.app_service_plans, app_value.app_service_plan, null) != null &&
-        var.app_service_plans[app_value.app_service_plan].os_type == "Linux"
-      )
-    ]
-  ]) : []
-
-  app_settings_from_kv_resolved = var.web_apps != null ? {
-    for app_name, app in var.web_apps :
-    app_name => merge([
-      for kv_ref_key, kv_ref in coalesce(app.app_settings_from_key_vault, {}) : {
-        for envvar, secret_name in kv_ref.app_settings :
-        envvar => "@Microsoft.KeyVault(VaultName=${kv_ref.key_vault_key != null ? azurerm_key_vault.this[kv_ref.key_vault_key].name : split("/", kv_ref.key_vault_id)[8]};SecretName=${secret_name})"
-      }
-    ]...)
-  } : {}
-
+  # Key Vault Secrets User for the app's SystemAssigned identity, one per app_settings_from_key_vault entry
   webapp_kv_app_settings_role_assignments = {
     for item in flatten([
-      for app_name, app in coalesce(var.web_apps, {}) : [
-        for kv_ref_key, kv_ref in coalesce(app.app_settings_from_key_vault, {}) : {
+      for app_name, app in local.linux_web_apps : [
+        for kv_ref_key, kv_ref in app.app_settings_from_key_vault : {
           key           = "${app_name}-${kv_ref_key}"
           app_name      = app_name
           key_vault_key = kv_ref.key_vault_key
           key_vault_id  = kv_ref.key_vault_id
         }
-      ]
+      ] if local.linux_web_app_system_identity[app_name]
     ]) : item.key => item
   }
 
-  # Derive GitHub Actions code_configuration from application_stack
+  # ---------------- Source control ----------------
+  linux_web_apps_with_source_control_token = {
+    for k, v in local.linux_web_apps : k => v if try(v.source_control.token, null) != null
+  }
+
+  # GitHub Actions code_configuration derived from application_stack
   webapp_github_code_config = {
-    for app_name, app in coalesce(var.web_apps, {}) :
+    for app_name, app in local.linux_web_apps :
     app_name => (
-      lookup(app.application_stack, "node_version", null) != null ? {
+      app.application_stack.node_version != null ? {
         runtime_stack   = "node"
         runtime_version = app.application_stack.node_version
-        } : lookup(app.application_stack, "python_version", null) != null ? {
+        } : app.application_stack.python_version != null ? {
         runtime_stack   = "python"
         runtime_version = app.application_stack.python_version
-        } : lookup(app.application_stack, "dotnet_version", null) != null ? {
+        } : app.application_stack.dotnet_version != null ? {
         runtime_stack   = "dotnetcore"
         runtime_version = app.application_stack.dotnet_version
-        } : lookup(app.application_stack, "dotnet_core_version", null) != null ? {
+        } : app.application_stack.dotnet_core_version != null ? {
         runtime_stack   = "dotnetcore"
         runtime_version = app.application_stack.dotnet_core_version
-        } : lookup(app.application_stack, "java_version", null) != null ? {
+        } : app.application_stack.java_version != null ? {
         runtime_stack   = "spring"
         runtime_version = app.application_stack.java_version
       } : null
@@ -142,68 +180,88 @@ locals {
   }
 }
 
+# Existing Application Insights resources referenced by web/function apps (application_insights_id)
+data "azurerm_application_insights" "app_service" {
+  for_each = local.app_service_existing_application_insights_ids
+
+  name                = split("/", each.value)[8]
+  resource_group_name = split("/", each.value)[4]
+}
+
+# Existing registries (acr_id) used for continuous deployment, read for their location
+data "azurerm_container_registry" "linux_webapp_acr" {
+  for_each = local.linux_web_apps_with_existing_registry_webhook
+
+  name                = split("/", each.value.application_stack.acr_id)[8]
+  resource_group_name = split("/", each.value.application_stack.acr_id)[4]
+}
+
 # ===================== Linux Web App =====================
 resource "azurerm_linux_web_app" "this" {
-  for_each = var.web_apps != null && var.app_service_plans != null ? {
-    for k, v in var.web_apps : k => v if var.app_service_plans[v.app_service_plan].os_type == "Linux"
-  } : {}
+  for_each = local.linux_web_apps
 
-  # The name can be overriden by the name variable but for consistency, I discourage it
-  name = each.value.name != null ? each.value.name : lower("${var.project_name}-${each.value.key != null ? each.value.key : each.key}-${var.environment}-${local.location_abbreviation_app_service_plan[each.value.app_service_plan]}")
-  # Imoportant that we set the location to that of the app service plan and not the resource group, as the app service plan may be in a different location than the resource group
+  # Overriding the name is meant for imports and special cases
+  name = each.value.name != null ? each.value.name : lower("${local.project_short_name}-${coalesce(each.value.key, each.key)}-${var.environment}-${local.location_abbreviation_app_service_plan[each.value.app_service_plan]}")
+  # The app must live in its plan's location, which may differ from the resource group's
   location            = azurerm_service_plan.this[each.value.app_service_plan].location
-  resource_group_name = azurerm_resource_group.this.name
-  # If the app_service_plan starts with /subscriptions, we must be passing the ID directly, which allows for remote app service plans to be used instead of the local ones
-  service_plan_id = azurerm_service_plan.this[each.value.app_service_plan].id
+  resource_group_name = coalesce(each.value.resource_group_name, azurerm_resource_group.this.name)
+  service_plan_id     = azurerm_service_plan.this[each.value.app_service_plan].id
 
-  https_only                               = each.value.https_only != null ? each.value.https_only : true
-  enabled                                  = each.value.enabled != null ? each.value.enabled : true
-  client_affinity_enabled                  = each.value.client_affinity_enabled != null ? each.value.client_affinity_enabled : false
-  ftp_publish_basic_authentication_enabled = each.value.ftp_publish_basic_authentication_enabled != null ? each.value.ftp_publish_basic_authentication_enabled : false
+  https_only                               = each.value.https_only
+  enabled                                  = each.value.enabled
+  client_affinity_enabled                  = each.value.client_affinity_enabled
+  ftp_publish_basic_authentication_enabled = each.value.ftp_publish_basic_authentication_enabled
+  public_network_access_enabled            = each.value.public_network_access_enabled
+  key_vault_reference_identity_id          = each.value.key_vault_reference_identity_id
 
-  #virtual_network_subnet_id = each.value.vnet_integration != null ? data.azurerm_subnet.webapps_vnet_integration[each.key].id : null
+  virtual_network_subnet_id = each.value.subnet_key != null ? local.subnet_ids[each.value.subnet_key] : each.value.subnet_id
 
   app_settings = merge(
     each.value.app_settings,
-    # each.value.application_insights != null ? {
-    #   "APPINSIGHTS_INSTRUMENTATIONKEY" = data.azurerm_application_insights.default[each.value.application_insights].instrumentation_key
-    # } : {},
-    lookup(each.value.application_stack, "continuous_deployment", null) == true ? {
+    each.value.application_insights_key != null || each.value.application_insights_id != null ? {
+      "APPLICATIONINSIGHTS_CONNECTION_STRING" = (
+        each.value.application_insights_key != null
+        ? local.application_insights_connection_strings[each.value.application_insights_key]
+        : data.azurerm_application_insights.app_service[each.value.application_insights_id].connection_string
+      )
+    } : {},
+    each.value.application_stack.continuous_deployment == true ? {
       "DOCKER_ENABLE_CI" = "true"
     } : {},
     local.app_settings_from_kv_resolved[each.key]
   )
 
-  public_network_access_enabled = each.value.public_network_access_enabled != null ? each.value.public_network_access_enabled : true
-
   site_config {
-    always_on                               = each.value.site_config["always_on"] != null ? each.value.site_config["always_on"] : true
-    worker_count                            = each.value.site_config["worker_count"] != null ? each.value.site_config["worker_count"] : null
-    ftps_state                              = each.value.site_config["ftps_state"] != null ? each.value.site_config["ftps_state"] : "Disabled"
-    local_mysql_enabled                     = each.value.site_config["local_mysql_enabled"] != null ? each.value.site_config["local_mysql_enabled"] : false
-    http2_enabled                           = each.value.site_config["http2_enabled"] != null ? each.value.site_config["http2_enabled"] : true
-    health_check_path                       = each.value.site_config["health_check_path"] != null ? each.value.site_config["health_check_path"] : null
-    health_check_eviction_time_in_min       = each.value.site_config["health_check_eviction_time_in_min"] != null ? each.value.site_config["health_check_eviction_time_in_min"] : null
-    use_32_bit_worker                       = each.value.site_config["use_32_bit_worker"] != null ? each.value.site_config["use_32_bit_worker"] : false
-    container_registry_use_managed_identity = each.value.site_config["container_registry_use_managed_identity"] != null ? each.value.site_config["container_registry_use_managed_identity"] : false
-    app_command_line                        = each.value.site_config["app_command_line"] != null ? each.value.site_config["app_command_line"] : null
-    websockets_enabled                      = each.value.site_config["websockets_enabled"] != null ? each.value.site_config["websockets_enabled"] : false
-    ip_restriction_default_action           = each.value.site_config["ip_restriction_default_action"] != null ? each.value.site_config["ip_restriction_default_action"] : lookup(each.value, "allow_front_door_access_restriction_front_door_id", null) != null ? "Deny" : "Allow"
-    scm_ip_restriction_default_action       = each.value.site_config["scm_ip_restriction_default_action"] != null ? each.value.site_config["scm_ip_restriction_default_action"] : "Allow"
-    vnet_route_all_enabled                  = each.value.site_config["vnet_route_all_enabled"] != null ? each.value.site_config["vnet_route_all_enabled"] : null
-    //scm_type                                = each.value.site_config["scm_type"] != null ? each.value.site_config["scm_type"] : "None"
+    always_on                               = each.value.site_config.always_on
+    worker_count                            = each.value.site_config.worker_count
+    ftps_state                              = each.value.site_config.ftps_state
+    local_mysql_enabled                     = each.value.site_config.local_mysql_enabled
+    http2_enabled                           = each.value.site_config.http2_enabled
+    health_check_path                       = each.value.site_config.health_check_path
+    health_check_eviction_time_in_min       = each.value.site_config.health_check_eviction_time_in_min
+    use_32_bit_worker                       = coalesce(each.value.site_config.use_32_bit_worker, each.value.site_config.use_32_bit_worker_process, false)
+    container_registry_use_managed_identity = each.value.site_config.container_registry_use_managed_identity
+    app_command_line                        = each.value.site_config.app_command_line
+    websockets_enabled                      = each.value.site_config.websockets_enabled
+    ip_restriction_default_action           = each.value.site_config.ip_restriction_default_action != null ? each.value.site_config.ip_restriction_default_action : (each.value.allow_front_door_access_restriction_front_door_id != null ? "Deny" : "Allow")
+    scm_ip_restriction_default_action       = each.value.site_config.scm_ip_restriction_default_action
+    vnet_route_all_enabled                  = each.value.site_config.vnet_route_all_enabled
 
     application_stack {
-      php_version         = lookup(each.value.application_stack, "php_version", null)
-      java_version        = lookup(each.value.application_stack, "java_version", null)
-      node_version        = lookup(each.value.application_stack, "node_version", null)
-      python_version      = lookup(each.value.application_stack, "python_version", null)
-      dotnet_version      = lookup(each.value.application_stack, "dotnet_version", null)
-      docker_image_name   = lookup(each.value.application_stack, "docker_image_name", null)
-      docker_registry_url = lookup(each.value.application_stack, "docker_registry_url", null)
+      php_version       = each.value.application_stack.php_version
+      java_version      = each.value.application_stack.java_version
+      node_version      = each.value.application_stack.node_version
+      python_version    = each.value.application_stack.python_version
+      dotnet_version    = each.value.application_stack.dotnet_version
+      docker_image_name = each.value.application_stack.docker_image_name
+      docker_registry_url = each.value.application_stack.docker_registry_url != null ? each.value.application_stack.docker_registry_url : (
+        each.value.application_stack.container_registry_key != null && each.value.application_stack.docker_image_name != null
+        ? "https://${azurerm_container_registry.this[each.value.application_stack.container_registry_key].login_server}"
+        : null
+      )
     }
-    # Now for the default ones
-    # Front Door one
+
+    # Front Door only: allows the AzureFrontDoor.Backend service tag carrying this Front Door's ID
     dynamic "ip_restriction" {
       for_each = each.value.allow_front_door_access_restriction_front_door_id != null ? [1] : []
 
@@ -214,7 +272,7 @@ resource "azurerm_linux_web_app" "this" {
         service_tag = "AzureFrontDoor.Backend"
         headers = [
           {
-            x_azure_fdid      = ["${each.value.allow_front_door_access_restriction_front_door_id}"]
+            x_azure_fdid      = [each.value.allow_front_door_access_restriction_front_door_id]
             x_fd_health_probe = []
             x_forwarded_for   = []
             x_forwarded_host  = []
@@ -223,127 +281,115 @@ resource "azurerm_linux_web_app" "this" {
       }
     }
 
-    # To allow internal pings always on and healthchecks to still work when front door restriction is in place
-    # dynamic "ip_restriction" {
-    #   for_each = each.value.allow_front_door_access_restriction_front_door_id != null ? [1] : []
-
-    #   content {
-    #     name        = "Allow AppServiceManagement"
-    #     priority    = 110
-    #     action      = "Allow"
-    #     service_tag = "AppServiceManagement"
-    #   }
-    # }
-
-    # Now is there are any custom restrictions, create them
     dynamic "ip_restriction" {
-      for_each = each.value.custom_ip_restrictions != null ? each.value.custom_ip_restrictions : []
+      for_each = coalesce(each.value.custom_ip_restrictions, [])
 
       content {
-        name                      = ip_restriction.value["name"]
-        action                    = ip_restriction.value["action"]
-        priority                  = ip_restriction.value["priority"]
-        ip_address                = lookup(ip_restriction.value, "ip_address", null)
-        service_tag               = lookup(ip_restriction.value, "service_tag", null)
-        headers                   = lookup(ip_restriction.value, "headers", [])
-        virtual_network_subnet_id = lookup(ip_restriction.value, "virtual_network_subnet_id", null)
+        name                      = ip_restriction.value.name
+        action                    = ip_restriction.value.action
+        priority                  = ip_restriction.value.priority
+        description               = ip_restriction.value.description
+        ip_address                = ip_restriction.value.ip_address
+        service_tag               = ip_restriction.value.service_tag
+        headers                   = coalesce(ip_restriction.value.headers, [])
+        virtual_network_subnet_id = ip_restriction.value.virtual_network_subnet_id
       }
     }
 
-    # CORS settings
     dynamic "cors" {
-      # If the identity type is not null, then create the identity block
-      for_each = each.value.site_config["cors"] != null ? [1] : []
+      for_each = each.value.site_config.cors != null ? [each.value.site_config.cors] : []
 
       content {
-        allowed_origins     = each.value.site_config["cors"]["allowed_origins"]
-        support_credentials = can(each.value.site_config["cors"]["support_credentials"] != null) ? each.value.site_config["cors"]["support_credentials"] : false
+        allowed_origins     = cors.value.allowed_origins
+        support_credentials = cors.value.support_credentials
       }
     }
 
     dynamic "auto_heal_setting" {
-      for_each = each.value.autoheal != null ? [1] : []
+      for_each = each.value.autoheal != null ? [each.value.autoheal] : []
 
       content {
         action {
-          action_type                    = each.value.autoheal.action.action_type
-          minimum_process_execution_time = each.value.autoheal.action.minimum_process_execution_time
+          action_type                    = auto_heal_setting.value.action.action_type
+          minimum_process_execution_time = auto_heal_setting.value.action.minimum_process_execution_time
         }
         trigger {
           status_code {
-            count             = each.value.autoheal.trigger.count
-            interval          = each.value.autoheal.trigger.interval
-            status_code_range = each.value.autoheal.trigger.status_code_range
-            sub_status        = each.value.autoheal.trigger.sub_status != null ? each.value.autoheal.trigger.sub_status : 0
-            win32_status_code = each.value.autoheal.trigger.win32_status_code != null ? each.value.autoheal.trigger.win32_status_code : 0
+            count             = auto_heal_setting.value.trigger.count
+            interval          = auto_heal_setting.value.trigger.interval
+            status_code_range = auto_heal_setting.value.trigger.status_code_range
+            sub_status        = auto_heal_setting.value.trigger.sub_status
+            win32_status_code = auto_heal_setting.value.trigger.win32_status_code
           }
         }
       }
     }
   }
 
+  # GitHub source control adds the integration's user-assigned identity next to the caller's identity
   dynamic "identity" {
-    for_each = (each.value.identity != null || (each.value.source_control != null && each.value.source_control.type == "GitHub")) ? [1] : []
+    for_each = each.value.identity != null || contains(keys(local.linux_web_apps_github), each.key) ? [1] : []
 
     content {
-      type = each.value.identity != null && each.value.identity.type == "SystemAssigned, UserAssigned" ? "SystemAssigned, UserAssigned" : (
-        each.value.identity != null ? each.value.identity.type : "UserAssigned"
+      type = (
+        local.linux_web_app_system_identity[each.key] && (
+          contains(keys(local.linux_web_apps_github), each.key) || (each.value.identity != null && can(regex("UserAssigned", try(each.value.identity.type, ""))))
+        ) ? "SystemAssigned, UserAssigned" : local.linux_web_app_system_identity[each.key] ? "SystemAssigned" : "UserAssigned"
       )
 
       identity_ids = concat(
-        each.value.identity != null && can(regex("UserAssigned", each.value.identity.type)) ? coalesce(each.value.identity.identity_ids, []) : [],
-        each.value.source_control != null && each.value.source_control.type == "GitHub" ? [azurerm_user_assigned_identity.github_integration[each.key].id] : []
+        each.value.identity != null && can(regex("UserAssigned", try(each.value.identity.type, ""))) ? coalesce(each.value.identity.identity_ids, []) : [],
+        contains(keys(local.linux_web_apps_github), each.key) ? [azurerm_user_assigned_identity.github_integration[each.key].id] : []
       )
     }
   }
 
-
   dynamic "logs" {
-    for_each = each.value.logs != null ? [1] : []
+    for_each = each.value.logs != null ? [each.value.logs] : []
 
     content {
-      detailed_error_messages = try(each.value.logs.detailed_error_messages, null)
-      failed_request_tracing  = try(each.value.logs.failed_request_tracing, null)
+      detailed_error_messages = logs.value.detailed_error_messages
+      failed_request_tracing  = logs.value.failed_request_tracing
 
       dynamic "http_logs" {
-        for_each = each.value.logs.http_logs != null ? [1] : []
+        for_each = logs.value.http_logs != null ? [logs.value.http_logs] : []
 
         content {
           dynamic "azure_blob_storage" {
-            for_each = each.value.logs.http_logs.azure_blob_storage != null ? [1] : []
+            for_each = http_logs.value.azure_blob_storage != null ? [http_logs.value.azure_blob_storage] : []
 
             content {
-              retention_in_days = try(each.value.logs.http_logs.azure_blob_storage.retention_in_days, null)
-              sas_url           = sensitive(each.value.logs.http_logs.azure_blob_storage.sas_url)
+              retention_in_days = azure_blob_storage.value.retention_in_days
+              sas_url           = sensitive(azure_blob_storage.value.sas_url)
             }
           }
 
           dynamic "file_system" {
-            for_each = each.value.logs.http_logs.file_system != null ? [1] : []
+            for_each = http_logs.value.file_system != null ? [http_logs.value.file_system] : []
 
             content {
-              retention_in_days = each.value.logs.http_logs.file_system.retention_in_days
-              retention_in_mb   = each.value.logs.http_logs.file_system.retention_in_mb
+              retention_in_days = file_system.value.retention_in_days
+              retention_in_mb   = file_system.value.retention_in_mb
             }
           }
         }
       }
 
       dynamic "application_logs" {
-        for_each = each.value.logs.application_logs != null ? [1] : []
+        for_each = logs.value.application_logs != null ? [logs.value.application_logs] : []
 
         content {
           dynamic "azure_blob_storage" {
-            for_each = each.value.logs.application_logs.azure_blob_storage != null ? [1] : []
+            for_each = application_logs.value.azure_blob_storage != null ? [application_logs.value.azure_blob_storage] : []
 
             content {
-              level             = each.value.logs.application_logs.azure_blob_storage.level
-              retention_in_days = each.value.logs.application_logs.azure_blob_storage.retention_in_days
-              sas_url           = sensitive(each.value.logs.application_logs.azure_blob_storage.sas_url)
+              level             = azure_blob_storage.value.level
+              retention_in_days = azure_blob_storage.value.retention_in_days
+              sas_url           = sensitive(azure_blob_storage.value.sas_url)
             }
           }
 
-          file_system_level = each.value.logs.application_logs.file_system_level
+          file_system_level = application_logs.value.file_system_level
         }
       }
     }
@@ -351,12 +397,7 @@ resource "azurerm_linux_web_app" "this" {
 
   tags = merge(
     local.common_tags,
-    each.value.tags != null ? each.value.tags : {},
-    # each.value.application_insights != null ? {
-    #   "hidden-link: /app-insights-conn-string"         = sensitive(data.azurerm_application_insights.default[each.value.application_insights].connection_string)
-    #   "hidden-link: /app-insights-instrumentation-key" = sensitive(data.azurerm_application_insights.default[each.value.application_insights].instrumentation_key)
-    #   "hidden-link: /app-insights-resource-id"         = data.azurerm_application_insights.default[each.value.application_insights].id
-    # } : {},
+    coalesce(each.value.tags, {}),
     each.value.allow_front_door_access_restriction_front_door_id != null ? {
       "frontdoor" = "true",
       "hardened"  = "true"
@@ -364,23 +405,21 @@ resource "azurerm_linux_web_app" "this" {
       "frontdoor" = "false",
       "hardened"  = "false"
     },
-    lookup(each.value.application_stack, "acr_id", null) != null ? {
-      "hidden-link: acrResourceId" = jsonencode({ subscriptionId = split("/", each.value.application_stack.acr_id)[2], resourceGroupName = split("/", each.value.application_stack.acr_id)[4], registryName = split("/", each.value.application_stack.acr_id)[8] })
+    # Portal links to the Application Insights resource and the image's registry
+    each.value.application_insights_key != null || each.value.application_insights_id != null ? {
+      "hidden-link: /app-insights-resource-id" = each.value.application_insights_key != null ? local.application_insights_ids[each.value.application_insights_key] : each.value.application_insights_id
+    } : {},
+    contains(keys(local.linux_web_apps_with_registry), each.key) ? {
+      "hidden-link: acrResourceId" = jsonencode({
+        subscriptionId    = split("/", local.linux_web_app_registry_ids[each.key])[2]
+        resourceGroupName = split("/", local.linux_web_app_registry_ids[each.key])[4]
+        registryName      = split("/", local.linux_web_app_registry_ids[each.key])[8]
+      })
     } : {}
   )
-
-  lifecycle {
-    ignore_changes = [
-      #connection_string,
-      #app_settings,
-      #sticky_settings,
-      #site_config[0].application_stack
-    ]
-  }
 }
 
 # ===================== SSL Certificates and Custom Domains =====================
-// Linux app custom domain binding
 resource "azurerm_app_service_custom_hostname_binding" "linux_webapp" {
   for_each = {
     for item in local.linux_web_apps_with_domains :
@@ -388,81 +427,53 @@ resource "azurerm_app_service_custom_hostname_binding" "linux_webapp" {
   }
 
   hostname            = each.value.domain
-  resource_group_name = azurerm_resource_group.this.name
+  resource_group_name = azurerm_linux_web_app.this[each.value.app_key].resource_group_name
   app_service_name    = azurerm_linux_web_app.this[each.value.app_key].name
-}
 
-data "azurerm_key_vault" "linux_key_vault_as_secret" {
-  for_each = {
-    for k, v in local.key_vault_certificates : k => v if v.secret_name != null
+  # The binding's SSL state is managed by azurerm_app_service_certificate_binding
+  lifecycle {
+    ignore_changes = [ssl_state, thumbprint]
   }
-
-  name                = split("/", each.value.key_vault_id)[8]
-  resource_group_name = split("/", each.value.key_vault_id)[4]
-}
-
-data "azurerm_key_vault" "linux_key_vault_as_certificate" {
-  for_each = {
-    for k, v in local.key_vault_certificates : k => v if v.certificate_name != null
-  }
-
-  name                = split("/", each.value.key_vault_id)[8]
-  resource_group_name = split("/", each.value.key_vault_id)[4]
 }
 
 data "azurerm_key_vault_secret" "linux_web_app_certificate_secret" {
-  for_each = {
-    for k, v in local.key_vault_certificates : k => v if v.secret_name != null
-  }
+  for_each = { for k, v in local.key_vault_certificates : k => v if v.secret_name != null }
 
   name         = each.value.secret_name
-  key_vault_id = data.azurerm_key_vault.linux_key_vault_as_secret[each.key].id
+  key_vault_id = each.value.key_vault_id
 }
 
 data "azurerm_key_vault_secret" "linux_web_app_certificate_certificate" {
-  for_each = {
-    for k, v in local.key_vault_certificates : k => v if v.certificate_name != null
-  }
+  for_each = { for k, v in local.key_vault_certificates : k => v if v.certificate_name != null }
 
   name         = each.value.certificate_name
-  key_vault_id = data.azurerm_key_vault.linux_key_vault_as_certificate[each.key].id
+  key_vault_id = each.value.key_vault_id
 }
 
-# Certificate resource as secret
+# Certificate imported by key vault secret reference: App Service follows renewals
 resource "azurerm_app_service_certificate" "app_service_certificate_as_secret" {
-  for_each = {
-    for k, v in local.key_vault_certificates : k => v if v.secret_name != null
-  }
+  for_each = { for k, v in local.key_vault_certificates : k => v if v.secret_name != null }
 
   name                = each.value.name != null ? each.value.name : "${each.value.key}-${each.value.location}"
   location            = each.value.location
   resource_group_name = azurerm_resource_group.this.name
   key_vault_secret_id = data.azurerm_key_vault_secret.linux_web_app_certificate_secret[each.key].versionless_id
 
-  tags = merge(
-    local.common_tags,
-    each.value.tags != null ? each.value.tags : {}
-  )
+  tags = merge(local.common_tags, coalesce(each.value.tags, {}))
 }
 
-# Certificate resource as certificate
+# Certificate imported once as a PFX
 resource "azurerm_app_service_certificate" "app_service_certificate_as_certificate" {
-  for_each = {
-    for k, v in local.key_vault_certificates : k => v if v.certificate_name != null
-  }
+  for_each = { for k, v in local.key_vault_certificates : k => v if v.certificate_name != null }
 
   name                = each.value.name != null ? each.value.name : "${each.value.key}-${each.value.location}"
   location            = each.value.location
   resource_group_name = azurerm_resource_group.this.name
-  pfx_blob            = data.azurerm_key_vault_secret.linux_web_app_certificate_certificate["${each.value.location}.${each.value.certificate_name}"].value
+  pfx_blob            = data.azurerm_key_vault_secret.linux_web_app_certificate_certificate[each.key].value
 
-  tags = merge(
-    local.common_tags,
-    each.value.tags != null ? each.value.tags : {}
-  )
+  tags = merge(local.common_tags, coalesce(each.value.tags, {}))
 }
 
-# Linux Web App Certificate binding resouces for certificates as secrets and as certificates
 resource "azurerm_app_service_certificate_binding" "linux_key_vault_certificate_as_secret" {
   for_each = {
     for item in local.linux_web_apps_with_key_vault_certificates :
@@ -473,13 +484,8 @@ resource "azurerm_app_service_certificate_binding" "linux_key_vault_certificate_
   hostname_binding_id = azurerm_app_service_custom_hostname_binding.linux_webapp[each.key].id
   certificate_id      = azurerm_app_service_certificate.app_service_certificate_as_secret[each.value.certificate_full_key].id
   ssl_state           = "SniEnabled"
-
-  depends_on = [
-    azurerm_app_service_certificate.app_service_certificate_as_secret
-  ]
 }
 
-# Linux Web App Certificate resource as certificate
 resource "azurerm_app_service_certificate_binding" "linux_key_vault_certificate_as_certificate" {
   for_each = {
     for item in local.linux_web_apps_with_key_vault_certificates :
@@ -490,23 +496,37 @@ resource "azurerm_app_service_certificate_binding" "linux_key_vault_certificate_
   hostname_binding_id = azurerm_app_service_custom_hostname_binding.linux_webapp[each.key].id
   certificate_id      = azurerm_app_service_certificate.app_service_certificate_as_certificate[each.value.certificate_full_key].id
   ssl_state           = "SniEnabled"
-
-  depends_on = [
-    azurerm_app_service_certificate.app_service_certificate_as_certificate
-  ]
 }
 
-# Provide access to the web app's managed identity to the key vault if there are any app settings referencing key vault secrets
+# Free App Service managed certificate (the domain's DNS must already point at the app)
+resource "azurerm_app_service_managed_certificate" "linux_webapp" {
+  for_each = {
+    for item in local.linux_web_apps_with_domains :
+    "${item.app_key}-${item.domain}" => item
+    if item.app_service_managed_certificate
+  }
+
+  custom_hostname_binding_id = azurerm_app_service_custom_hostname_binding.linux_webapp[each.key].id
+
+  tags = merge(local.common_tags, coalesce(local.linux_web_apps[each.value.app_key].tags, {}))
+}
+
+resource "azurerm_app_service_certificate_binding" "linux_managed_certificate" {
+  for_each = azurerm_app_service_managed_certificate.linux_webapp
+
+  hostname_binding_id = azurerm_app_service_custom_hostname_binding.linux_webapp[each.key].id
+  certificate_id      = each.value.id
+  ssl_state           = "SniEnabled"
+}
+
+# Key Vault Secrets User for app settings that reference key vault secrets
 resource "azurerm_role_assignment" "webapp_kv_app_settings_access" {
   for_each = local.webapp_kv_app_settings_role_assignments
 
-  scope                = each.value.key_vault_key != null ? azurerm_key_vault.this[each.value.key_vault_key].id : each.value.key_vault_id
+  scope                = each.value.key_vault_key != null ? local.key_vault_ids[each.value.key_vault_key] : each.value.key_vault_id
   role_definition_name = "Key Vault Secrets User"
   principal_id         = azurerm_linux_web_app.this[each.value.app_name].identity[0].principal_id
-
-  description = "Granted by module terraform-azure-module for app settings reference to key vault secrets in web app ${var.project_name}-${each.value.app_name}"
-
-  depends_on = [azurerm_linux_web_app.this]
+  description          = "Key vault references in the app settings of web app ${azurerm_linux_web_app.this[each.value.app_name].name}"
 }
 
 # Diagnostic settings for Linux web apps
@@ -516,70 +536,51 @@ resource "azurerm_monitor_diagnostic_setting" "linux_webapp_diagnostic" {
   name               = each.value.name != null ? each.value.name : "${var.project_name}-${each.value.web_app}-${var.environment}-${local.location_abbreviation}-${each.value.key}-diagnostic"
   target_resource_id = azurerm_linux_web_app.this[each.value.web_app].id
 
-  log_analytics_workspace_id     = coalesce(each.value.log_analytics_workspace_id, null)
+  log_analytics_workspace_id     = each.value.log_analytics_workspace_key != null ? local.log_analytics_workspace_ids[each.value.log_analytics_workspace_key] : each.value.log_analytics_workspace_id
   storage_account_id             = each.value.storage_account_id
   eventhub_name                  = each.value.eventhub_namespace
   eventhub_authorization_rule_id = each.value.eventhub_authorization_rule_id
 
   dynamic "enabled_log" {
-    for_each = {
-      for cat, enabled in each.value.log_categories :
-      cat => enabled
-      if enabled == true && cat != "AllMetrics"
-    }
+    for_each = { for cat, enabled in each.value.log_categories : cat => enabled if enabled == true && cat != "AllMetrics" }
     content {
       category = enabled_log.key
     }
   }
 
   dynamic "enabled_metric" {
-    for_each = try(each.value.log_categories.AllMetrics, false) ? ["AllMetrics"] : []
+    for_each = try(each.value.log_categories.AllMetrics, false) == true ? ["AllMetrics"] : []
     content {
       category = enabled_metric.value
     }
   }
-
-  depends_on = [azurerm_linux_web_app.this]
 }
 
-# =================== Github Integration ===================
-# Create a user-assigned managed identity for the github integration
+# =================== GitHub Integration ===================
+# User-assigned identity that GitHub Actions logs in with (OIDC) to deploy the app
 resource "azurerm_user_assigned_identity" "github_integration" {
-  for_each = var.web_apps != null ? {
-    for k, v in var.web_apps : k => v
-    if v.source_control != null && v.source_control != null && v.source_control.type == "GitHub"
-  } : {}
+  for_each = local.linux_web_apps_github
 
-  name                = each.value.name != null ? each.value.name : lower("${var.project_name}-${each.value.key != null ? each.value.key : each.key}-${var.environment}-${local.location_abbreviation_app_service_plan[each.value.app_service_plan]}-github-integration")
-  resource_group_name = azurerm_resource_group.this.name
+  name                = each.value.name != null ? each.value.name : lower("${local.project_short_name}-${coalesce(each.value.key, each.key)}-${var.environment}-${local.location_abbreviation_app_service_plan[each.value.app_service_plan]}-github-integration")
+  resource_group_name = coalesce(each.value.resource_group_name, azurerm_resource_group.this.name)
   location            = azurerm_resource_group.this.location
 
-  tags = merge(
-    local.common_tags,
-    each.value.tags != null ? each.value.tags : {}
-  )
+  tags = merge(local.common_tags, coalesce(each.value.tags, {}))
 }
 
-# Github OIDC federated credential for the web app's github UAMI
+# Trusts workflow runs of the configured repository branch
 resource "azurerm_federated_identity_credential" "github_integration" {
-  for_each = var.web_apps != null ? {
-    for k, v in var.web_apps : k => v
-    if v.source_control != null && v.source_control != null && v.source_control.type == "GitHub"
-  } : {}
+  for_each = local.linux_web_apps_github
 
   name                      = "${var.project_name}-${each.key}-${var.environment}-oidc-federated-credential"
   audience                  = ["api://AzureADTokenExchange"]
   issuer                    = "https://token.actions.githubusercontent.com"
   user_assigned_identity_id = azurerm_user_assigned_identity.github_integration[each.key].id
-  subject                   = "repo:${replace(each.value.source_control.repo_url, "https://github.com/", "")}:ref:refs/heads/${each.value.source_control.branch}"
+  subject                   = "repo:${trimsuffix(replace(each.value.source_control.repo_url, "https://github.com/", ""), ".git")}:ref:refs/heads/${coalesce(each.value.source_control.branch, "main")}"
 }
 
-# Also the user managed identity will need website contributor for the web app
 resource "azurerm_role_assignment" "github_integration" {
-  for_each = var.web_apps != null ? {
-    for k, v in var.web_apps : k => v
-    if v.source_control != null && v.source_control != null && v.source_control.type == "GitHub"
-  } : {}
+  for_each = local.linux_web_apps_github
 
   principal_id         = azurerm_user_assigned_identity.github_integration[each.key].principal_id
   role_definition_name = "Website Contributor"
@@ -587,25 +588,42 @@ resource "azurerm_role_assignment" "github_integration" {
 }
 
 # ================= Source Control Integration =================
+# Token read from a key vault secret
+data "azurerm_key_vault_secret" "source_control_token" {
+  for_each = local.linux_web_apps_with_source_control_token
+
+  name = each.value.source_control.token.secret_name
+  key_vault_id = (
+    each.value.source_control.token.key_vault_key != null ? local.key_vault_ids[each.value.source_control.token.key_vault_key] :
+    each.value.source_control.token.key_vault_id != null ? each.value.source_control.token.key_vault_id :
+    "/subscriptions/${data.azurerm_client_config.current.subscription_id}/resourceGroups/${each.value.source_control.token.key_vault_resource_group}/providers/Microsoft.KeyVault/vaults/${each.value.source_control.token.key_vault_name}"
+  )
+}
+
+# Subscription-wide source control token (one per type)
+resource "azurerm_source_control_token" "this" {
+  for_each = local.linux_web_apps_with_source_control_token
+
+  type  = each.value.source_control.token.type
+  token = data.azurerm_key_vault_secret.source_control_token[each.key].value
+}
+
 resource "azurerm_app_service_source_control" "this" {
-  for_each = var.web_apps != null ? {
-    for k, v in var.web_apps : k => v
-    if v.source_control != null && v.source_control != null
-  } : {}
+  for_each = { for k, v in local.linux_web_apps : k => v if v.source_control != null }
 
   app_id                 = azurerm_linux_web_app.this[each.key].id
-  repo_url               = each.value.source_control["repo_url"]
-  branch                 = each.value.source_control["branch"] != null ? each.value.source_control["branch"] : null
-  use_manual_integration = each.value.source_control["use_manual_integration"] != null ? each.value.source_control["use_manual_integration"] : false
+  repo_url               = each.value.source_control.repo_url
+  branch                 = each.value.source_control.branch
+  use_manual_integration = each.value.source_control.use_manual_integration
 
   dynamic "github_action_configuration" {
-    for_each = each.value.source_control.type == "GitHub" && each.value.source_control.github_action_configuration != null ? [each.value.source_control.github_action_configuration] : []
+    for_each = try(each.value.source_control.type, null) == "GitHub" && try(each.value.source_control.github_action_configuration, null) != null ? [each.value.source_control.github_action_configuration] : []
 
     content {
       generate_workflow_file = github_action_configuration.value.generate_workflow_file
 
       dynamic "code_configuration" {
-        for_each = local.webapp_github_code_config[each.key] != null ? [local.webapp_github_code_config[each.key]] : []
+        for_each = local.webapp_github_code_config[each.key] != null && github_action_configuration.value.container_configuration == null ? [local.webapp_github_code_config[each.key]] : []
 
         content {
           runtime_stack   = code_configuration.value.runtime_stack
@@ -625,83 +643,61 @@ resource "azurerm_app_service_source_control" "this" {
   }
 
   lifecycle {
-    ignore_changes = [
-      github_action_configuration
-    ]
+    ignore_changes = [github_action_configuration]
   }
 
-  depends_on = [
-    azurerm_linux_web_app.this,
-    #azurerm_source_control_token.this # Ensure the source control token is created before the source control integration
-  ]
+  depends_on = [azurerm_source_control_token.this]
 }
 
-# ===================== VNet Integration =====================
-# resource "azurerm_app_service_virtual_network_swift_connection" "default" {
-#   for_each = var.web_apps != null ? {
-#     for k, v in var.web_apps : k => v
-#     if v.vnet_integration != null && var.vnet != null
-#   } : {}
-
-#   app_service_id = azurerm_linux_web_app.this[each.key].id
-#   subnet_id      = data.azurerm_subnet.webapps_vnet_integration[each.key].id
-# }
-
-
-
-# ACR hook and acr pull
-# Note: webhooks can only be created in the same subscription as the ACR.
-# When acr_location is set (cross-subscription ACR), the webhook is skipped here;
-# use the linux_web_app_acr_webhook_uris output to configure the webhook externally.
+# ===================== Container registry =====================
+# Webhook that redeploys the app when its image is pushed (continuous_deployment).
+# Not created for registries in another subscription (acr_location set): see output linux_web_app_acr_webhook_uris.
 resource "azurerm_container_registry_webhook" "linux_webapp_webhook" {
-  for_each = var.web_apps != null && var.app_service_plans != null ? {
-    for k, v in var.web_apps : k => v
-    if lookup(var.app_service_plans, v.app_service_plan, null) != null &&
-    var.app_service_plans[v.app_service_plan].os_type == "Linux" &&
-    lookup(v.application_stack, "continuous_deployment", false) == true &&
-    lookup(v.application_stack, "acr_id", null) != null &&
-    lookup(v.application_stack, "acr_location", null) == null
-  } : {}
+  for_each = local.linux_web_apps_with_webhook
 
-  name                = "${replace(var.project_name, "-", "")}${replace(each.key, "-", "")}${var.environment}"
-  location            = each.value.application_stack.acr_location != null ? each.value.application_stack.acr_location : data.azurerm_container_registry.linux_webapp_acr[each.key].location
-  resource_group_name = split("/", each.value.application_stack.acr_id)[4]
-  registry_name       = split("/", each.value.application_stack.acr_id)[8]
-  service_uri         = "https://${azurerm_linux_web_app.this[each.key].site_credential.0.name}:${azurerm_linux_web_app.this[each.key].site_credential.0.password}@${azurerm_linux_web_app.this[each.key].name}.scm.azurewebsites.net/api/registry/webhook" # Thanks to https://stackoverflow.com/questions/75307946/terraform-azure-how-to-get-deployment-webhook-url
-  actions             = ["push"]
-  scope               = each.value.application_stack["docker_image_name"] #"${split(":", each.value.application_stack["docker_image_name"])[0]}:*"
+  name = substr(replace("${local.project_short_name}${each.key}${var.environment}", "/[^a-zA-Z0-9]/", ""), 0, 50)
+  location = (
+    each.value.application_stack.container_registry_key != null
+    ? azurerm_container_registry.this[each.value.application_stack.container_registry_key].location
+    : data.azurerm_container_registry.linux_webapp_acr[each.key].location
+  )
+  resource_group_name = (
+    each.value.application_stack.container_registry_key != null
+    ? azurerm_container_registry.this[each.value.application_stack.container_registry_key].resource_group_name
+    : split("/", each.value.application_stack.acr_id)[4]
+  )
+  registry_name = (
+    each.value.application_stack.container_registry_key != null
+    ? azurerm_container_registry.this[each.value.application_stack.container_registry_key].name
+    : split("/", each.value.application_stack.acr_id)[8]
+  )
+  # Kudu registry webhook, authenticated with the app's publishing credentials
+  service_uri = "https://${azurerm_linux_web_app.this[each.key].site_credential[0].name}:${azurerm_linux_web_app.this[each.key].site_credential[0].password}@${azurerm_linux_web_app.this[each.key].name}.scm.azurewebsites.net/api/registry/webhook"
+  actions     = ["push"]
+  scope       = each.value.application_stack.docker_image_name
+
+  tags = merge(local.common_tags, coalesce(each.value.tags, {}))
 }
 
-
-# Now provide acr pull permissions to the web app if container_registry_use_managed_identity is true
+# AcrPull for the app's SystemAssigned identity when it pulls images with its managed identity
 resource "azurerm_role_assignment" "linux_webapp_acr_pull" {
-  for_each = var.web_apps != null && var.app_service_plans != null ? {
-    for k, v in var.web_apps : k => v
-    if lookup(v.application_stack, "acr_id", null) != null &&
-    lookup(v.site_config, "container_registry_use_managed_identity", false) == true &&
-    lookup(var.app_service_plans, v.app_service_plan, null) != null &&
-    var.app_service_plans[v.app_service_plan].os_type == "Linux"
-  } : {}
+  for_each = {
+    for k, v in local.linux_web_apps_with_registry : k => v
+    if v.site_config.container_registry_use_managed_identity && local.linux_web_app_system_identity[k]
+  }
 
-  scope                            = each.value.application_stack.acr_id
+  scope                            = local.linux_web_app_registry_ids[each.key]
   role_definition_name             = "AcrPull"
   principal_id                     = azurerm_linux_web_app.this[each.key].identity[0].principal_id
   skip_service_principal_aad_check = true
-
-  depends_on = [
-    azurerm_linux_web_app.this
-  ]
 }
 
+# ===================== Alerts =====================
 resource "azurerm_monitor_activity_log_alert" "resource_health_alert" {
-  for_each = var.web_apps != null ? {
-    for k, v in var.web_apps :
-    k => v
-    if try(v.alert_rules.resource_health, null) != null
-  } : {}
+  for_each = { for k, v in local.linux_web_apps : k => v if try(v.alert_rules.resource_health, null) != null }
 
   name                = "resource-health-${azurerm_linux_web_app.this[each.key].name}"
-  resource_group_name = azurerm_resource_group.this.name
+  resource_group_name = azurerm_linux_web_app.this[each.key].resource_group_name
   location            = "global"
   scopes              = [azurerm_linux_web_app.this[each.key].id]
   description         = "Resource Health alert for ${azurerm_linux_web_app.this[each.key].name}"
@@ -709,18 +705,57 @@ resource "azurerm_monitor_activity_log_alert" "resource_health_alert" {
 
   criteria {
     category = "ResourceHealth"
-    # Only "category" and optionally "level" and "resource_id" are supported here
   }
 
   action {
-    action_group_id = each.value.alert_rules.resource_health.action_group_id
+    action_group_id = each.value.alert_rules.resource_health.action_group_key != null ? local.action_group_ids[each.value.alert_rules.resource_health.action_group_key] : each.value.alert_rules.resource_health.action_group_id
   }
 
-  tags = merge(
-    local.common_tags,
-    {
-      "webapp_name" = azurerm_linux_web_app.this[each.key].name
-    }
-  )
+  tags = merge(local.common_tags, { "webapp_name" = azurerm_linux_web_app.this[each.key].name })
 }
 
+# Container start-up failures, from AppServicePlatformLogs in Log Analytics
+resource "azurerm_monitor_scheduled_query_rules_alert" "container_failures" {
+  for_each = {
+    for k, v in local.linux_web_apps : k => v
+    if try(v.alert_rules.container_failures, null) != null && (
+      try(v.alert_rules.container_failures.log_analytics_workspace_key, null) != null || try(v.alert_rules.container_failures.log_analytics_workspace_id, null) != null
+    )
+  }
+
+  name                = "${azurerm_linux_web_app.this[each.key].name}-container-startup-failure"
+  resource_group_name = azurerm_linux_web_app.this[each.key].resource_group_name
+  location            = azurerm_linux_web_app.this[each.key].location
+
+  action {
+    action_group = [
+      each.value.alert_rules.container_failures.action_group_key != null ? local.action_group_ids[each.value.alert_rules.container_failures.action_group_key] : each.value.alert_rules.container_failures.action_group_id
+    ]
+  }
+
+  data_source_id = each.value.alert_rules.container_failures.log_analytics_workspace_key != null ? local.log_analytics_workspace_ids[each.value.alert_rules.container_failures.log_analytics_workspace_key] : each.value.alert_rules.container_failures.log_analytics_workspace_id
+
+  description = "Alert when the ${azurerm_linux_web_app.this[each.key].name} App Service Linux container fails to start."
+  enabled     = each.value.alert_rules.container_failures.enabled
+  severity    = 0 # Critical
+  frequency   = 5
+  time_window = 5
+
+  # Managed identity token warnings are noise for start-up failures
+  query = <<-KUSTO
+    AppServicePlatformLogs
+    | where Level in ("Warning", "Error", "Critical")
+    | where Message !has "_managedIdentity" and Message !has "ManagedIdentity"
+    | extend SiteName = extract(@"([^/]+)$", 1, _ResourceId)
+    | where SiteName =~ "${azurerm_linux_web_app.this[each.key].name}"
+    | summarize Count = count() by Host, Message, bin(TimeGenerated, 5m)
+    | where Count >= 2
+  KUSTO
+
+  trigger {
+    operator  = "GreaterThan"
+    threshold = 0
+  }
+
+  tags = merge(local.common_tags, { "webapp_name" = azurerm_linux_web_app.this[each.key].name })
+}

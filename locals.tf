@@ -6,10 +6,14 @@ locals {
     "workspace"                     = terraform.workspace,
     "last-modified-in-terraform-by" = data.azurerm_client_config.current.object_id
     },
+    var.repository_name != null ? { "repository" = var.repository_name } : {},
     var.common_tags
   )
 
-  location_abbreviations = {
+  # Used where Azure limits name length
+  project_short_name = coalesce(var.project_short_name, var.project_name)
+
+  builtin_location_abbreviations = {
     # Europe
     "West Europe"          = "we"
     "westeurope"           = "we"
@@ -41,6 +45,12 @@ locals {
     "ukwest"               = "ukw"
   }
 
-  # We can use this to get the location abbreviation from the location name, use it to name resources
-  location_abbreviation = lookup(local.location_abbreviations, var.location, "")
+  # Caller-supplied entries win, so a new region can be supported without a module change
+  location_abbreviations = merge(local.builtin_location_abbreviations, var.location_abbreviations)
+
+  # Strict lookup: var.location is validated against this map
+  location_abbreviation = local.location_abbreviations[var.location]
+
+  # Matches a GUID; used to tell object/client IDs apart from names
+  guid_regex = "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
 }

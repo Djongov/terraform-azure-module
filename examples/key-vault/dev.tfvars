@@ -15,11 +15,18 @@ key_vaults = {
     network_default_action        = "Allow"         # Allow or Deny
     ip_rules                      = []
     soft_delete_retention_days    = 7
-    # Grants Key Vault Secrets Officer to these Microsoft first-party services
+    purge_protection_enabled      = false
+    # Allow subnets from var.vnets ("<vnet_key>/<subnet_key>") or existing subnets through the firewall.
+    # The subnets need the Microsoft.KeyVault service endpoint.
+    # subnet_keys = ["hub/app"]
+    # subnet_ids  = ["/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Network/virtualNetworks/<vnet>/subnets/<subnet>"]
+
+    # Grants Key Vault Secrets Officer to Microsoft first-party services: a client ID, display name or alias.
+    # The service principal must exist in your tenant (it appears once the resource provider is registered).
     provider_access = [
-      "Microsoft.Azure.CertificateRegistration",
-      "Microsoft Azure WebSites",
-      "Microsoft.AzureFrontDoor-Cdn",
+      "Microsoft Azure App Service",
+      # "Microsoft.Azure.CertificateRegistration", # App Service certificate orders
+      # "Microsoft.AzureFrontDoor-Cdn",            # Front Door bring-your-own certificates
     ]
     # Random secrets generated and stored in the vault
     random_secrets = {
@@ -30,7 +37,8 @@ key_vaults = {
         override_special = "!#$%"
       }
     }
-    # Role assignments. Principals are looked up by name, so they must already exist.
+    # Role assignments. Keys are object IDs, or names (UPN for users, display name for groups and
+    # service principals) which are looked up, so they must already exist.
     # iam = {
     #   users              = { "jane.doe@contoso.com" = ["Key Vault Administrator"] } # user principal name
     #   groups             = { "kv-readers" = ["Key Vault Secrets User"] }            # group display name

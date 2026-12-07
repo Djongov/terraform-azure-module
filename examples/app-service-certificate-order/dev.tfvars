@@ -14,6 +14,8 @@ app_service_certificates = {
     product_type      = "Standard" # Standard or WildCard
     auto_renew        = true
     key_size          = 2048
-    validity_in_years = 1
+    validity_in_years = 1 # 1 or 3, ignored after creation
+    # name = "example-com-cert" # defaults to the map key
+    tags = { domain = "example.com" }
   }
 }

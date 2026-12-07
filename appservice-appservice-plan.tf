@@ -1,23 +1,30 @@
-resource "azurerm_service_plan" "this" {
-  for_each = var.app_service_plans != null ? {
-    for k, v in var.app_service_plans : k => v
-  } : {}
+locals {
+  app_service_plans = var.app_service_plans != null ? var.app_service_plans : {}
 
-  name                     = each.value.name != null ? each.value.name : each.value.key != null ? lower("${var.project_name}-${each.value.key}-farm-${var.environment}-${local.location_abbreviation_app_service_plan[each.key]}") : lower("${var.project_name}-farm-${var.environment}-${local.location_abbreviation_app_service_plan[each.key]}")
-  location                 = each.value.location != null ? each.value.location : azurerm_resource_group.this.location
-  resource_group_name      = azurerm_resource_group.this.name
+  # Plans may sit in a different location than the resource group; apps on a plan inherit its location
+  app_service_plan_locations = { for k, v in local.app_service_plans : k => coalesce(v.location, var.location) }
+
+  location_abbreviation_app_service_plan = {
+    for k, v in local.app_service_plans : k => lookup(local.location_abbreviations, local.app_service_plan_locations[k], "")
+  }
+}
+
+resource "azurerm_service_plan" "this" {
+  for_each = local.app_service_plans
+
+  # Name: explicit name, else <project>-<key>-farm-<env>-<location> when `key` is set, else <project>-farm-<env>-<location>
+  name = each.value.name != null ? each.value.name : (
+    each.value.key != null
+    ? lower("${local.project_short_name}-${each.value.key}-farm-${var.environment}-${local.location_abbreviation_app_service_plan[each.key]}")
+    : lower("${local.project_short_name}-farm-${var.environment}-${local.location_abbreviation_app_service_plan[each.key]}")
+  )
+  location                 = local.app_service_plan_locations[each.key]
+  resource_group_name      = coalesce(each.value.resource_group_name, azurerm_resource_group.this.name)
   os_type                  = each.value.os_type
   sku_name                 = each.value.sku
-  worker_count             = each.value.worker_count != null ? each.value.worker_count : null
-  zone_balancing_enabled   = each.value.zone_balancing_enabled != null ? each.value.zone_balancing_enabled : false
-  per_site_scaling_enabled = each.value.per_site_scaling_enabled != null ? each.value.per_site_scaling_enabled : false
-  tags = merge(
-    local.common_tags,
-    each.value.tags != null ? each.value.tags : {}
-  )
-  lifecycle {
-    ignore_changes = [
-      #worker_count
-    ]
-  }
+  worker_count             = each.value.worker_count
+  zone_balancing_enabled   = each.value.zone_balancing_enabled
+  per_site_scaling_enabled = each.value.per_site_scaling_enabled
+
+  tags = merge(local.common_tags, coalesce(each.value.tags, {}))
 }

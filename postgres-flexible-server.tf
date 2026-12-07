@@ -1,85 +1,105 @@
 locals {
-  # PostgreSQL Flexible Servers databases
-  postgresql_databases = {
-    for db in flatten([
-      for servers_key, servers in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} : [
-        for database_key, databases in servers.databases : {
-          server           = servers_key
-          database         = database_key
-          database_details = databases
-        }
-      ]
-    ]) : "${db.server}-${db.database}" => db
+  postgresql_flexible_servers = var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {}
+
+  # Replicas reference their source server, so they live in a separate resource
+  postgresql_primary_servers = { for k, v in local.postgresql_flexible_servers : k => v if v.create_mode != "Replica" }
+  postgresql_replica_servers = { for k, v in local.postgresql_flexible_servers : k => v if v.create_mode == "Replica" }
+
+  # Servers whose password goes through the write-only argument
+  postgresql_wo_servers = { for k, v in local.postgresql_primary_servers : k => v if v.administrator_password_wo != null }
+
+  postgresql_server_names = {
+    for k, v in local.postgresql_flexible_servers :
+    k => v.name != null ? v.name : lower("${var.project_name}-${k}-${var.environment}-${local.location_abbreviation}")
   }
 
-  # PostgreSQL Flexible Servers firewall rules
-  postgresql_firewall_rules = flatten([
-    for servers_key, servers in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} : [
-      for rule_key, rule in servers.firewall_rules != null ? servers.firewall_rules : {} : {
-        server   = servers_key
-        rule_key = rule_key
-        rule     = rule
+  # Server ID per key, primaries and replicas alike
+  postgresql_server_ids = merge(
+    { for k, v in azurerm_postgresql_flexible_server.this : k => v.id },
+    { for k, v in azurerm_postgresql_flexible_server.replica : k => v.id },
+  )
+
+  # The password the server actually uses (stored in the key vault)
+  postgresql_admin_passwords = merge(
+    { for k, v in random_password.postgresql_server : k => v.result },
+    { for k, v in random_password.postgresql_server_wo : k => v.result },
+  )
+
+  # Private endpoints: filtered on caller-provided keys only, so the set is known at plan time
+  postgresql_private_endpoints = { for k, v in local.postgresql_flexible_servers : k => v if v.subnet_key != null || v.subnet_id != null }
+
+  postgresql_databases = merge([
+    for server_key, server in local.postgresql_flexible_servers : {
+      for db_key, db in coalesce(server.databases, {}) :
+      "${server_key}-${db_key}" => {
+        server           = server_key
+        database         = db_key
+        database_details = db
       }
-    ]
-  ])
-
-  # Map each PostgreSQL server to its referenced web app's outbound IPs
-  postgresql_webapp_firewall_rules = {
-    for postgresql_key, postgresql_val in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} :
-    postgresql_key => {
-      webapp_key = postgresql_val.allow_firewall_webapp
-      ips        = lookup(azurerm_linux_web_app.this[postgresql_val.allow_firewall_webapp], "outbound_ip_address_list", [])
     }
-    if postgresql_val.allow_firewall_webapp != null
+  ]...)
+
+  postgresql_firewall_rules = merge(
+    merge([
+      for server_key, server in local.postgresql_flexible_servers : {
+        for rule_key, rule in coalesce(server.firewall_rules, {}) :
+        "${server_key}-${rule_key}" => {
+          server           = server_key
+          name             = rule.name != null ? rule.name : rule_key
+          start_ip_address = rule.start_ip_address
+          end_ip_address   = rule.end_ip_address
+        }
+      }
+    ]...),
+    {
+      for server_key, server in local.postgresql_flexible_servers :
+      "${server_key}-AllowAllAzureServicesAndResourcesWithinAzureIps" => {
+        server           = server_key
+        name             = "AllowAllAzureServicesAndResourcesWithinAzureIps"
+        start_ip_address = "0.0.0.0"
+        end_ip_address   = "0.0.0.0"
+      } if server.allow_azure_services
+    }
+  )
+
+  # Each server's referenced web app and its possible outbound IPs.
+  # The IPs are known only once the web app exists: when the web app is created in the
+  # same apply, the firewall rules below cannot be planned (unknown for_each keys).
+  postgresql_webapp_firewall_rules = {
+    for server_key, server in local.postgresql_flexible_servers :
+    server_key => {
+      webapp_key = server.allow_firewall_webapp
+      ips        = azurerm_linux_web_app.this[server.allow_firewall_webapp].possible_outbound_ip_address_list
+    }
+    if server.allow_firewall_webapp != null
   }
 
-  # # Flattened webapp firewall rules for PostgreSQL
   postgresql_webapp_firewall_rule_map = {
     for rule in flatten([
-      for postgresql_key, info in local.postgresql_webapp_firewall_rules : [
+      for server_key, info in local.postgresql_webapp_firewall_rules : [
         for ip in info.ips : {
           webapp_key     = info.webapp_key
-          postgresql_key = postgresql_key
+          postgresql_key = server_key
           ip             = ip
         }
       ]
-    ]) : "allow-webapp-${rule.webapp_key}-${replace(rule.ip, ".", "-")}" => rule
+    ]) : "${rule.postgresql_key}/allow-webapp-${rule.webapp_key}-${replace(rule.ip, ".", "-")}" => rule
   }
 
-  # Map PostgreSQL servers to their private endpoint subnet IDs
-  # postgresql_private_endpoint_subnet_ids = {
-  #   for k, v in coalesce(var.postgresql_flexible_servers, {}) :
-  #   k => (
-  #     v.subnet_id != null ? v.subnet_id :
-  #     v.subnet_key != null && contains(keys(local.vnet_subnet_resources_map), v.subnet_key)
-  #     ? local.vnet_subnet_resources_map[v.subnet_key].id
-  #     : null
-  #   )
-  # }
-
-  # # Map of subnet resources created by azurerm_subnet.vnet_subnets or empty if no vnet
-  # vnet_subnet_resources_map = var.vnet != null ? azurerm_subnet.vnet_subnets : {}
-
-  # flattened diagnostic settings
   postgresql_diagnostic_settings = merge([
-    for postgres_server_key, postgres_server_value in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} : {
-      for diag_key, diag in postgres_server_value.diagnostic_settings != null ? postgres_server_value.diagnostic_settings : {} :
-      "${postgres_server_key}-${diag_key}" => {
-        server                         = postgres_server_key
-        key                            = diag_key
-        name                           = diag.name
-        log_analytics_workspace_id     = diag.log_analytics_workspace_id
-        storage_account_id             = diag.storage_account_id
-        eventhub_namespace             = diag.eventhub_namespace
-        eventhub_authorization_rule_id = diag.eventhub_authorization_rule_id
-        log_categories                 = diag.log_categories
-      }
+    for server_key, server in local.postgresql_flexible_servers : {
+      for diag_key, diag in coalesce(server.diagnostic_settings, {}) :
+      "${server_key}-${diag_key}" => merge(diag, {
+        server = server_key
+        key    = diag_key
+      })
+      if diag.log_analytics_workspace_key != null || diag.log_analytics_workspace_id != null || diag.storage_account_id != null || diag.eventhub_authorization_rule_id != null
     }
   ]...)
 }
 
 resource "random_password" "postgresql_server" {
-  for_each = var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {}
+  for_each = { for k, v in local.postgresql_primary_servers : k => v if v.administrator_password_wo == null }
 
   length           = 20
   lower            = true
@@ -90,10 +110,7 @@ resource "random_password" "postgresql_server" {
 }
 
 resource "random_password" "postgresql_server_wo" {
-  for_each = {
-    for k, v in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} :
-    k => v if v.administrator_password_wo != null && try(v.create_mode != "Default", false)
-  }
+  for_each = local.postgresql_wo_servers
 
   length           = 20
   lower            = true
@@ -103,226 +120,261 @@ resource "random_password" "postgresql_server_wo" {
   override_special = "!#$%"
 }
 
-
-resource "azurerm_postgresql_flexible_server" "this" {
-  for_each = var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {}
-
-  name                = each.value.name != null ? each.value.name : lower("${var.project_name}-${each.key}-${var.environment}-${local.location_abbreviation}")
-  resource_group_name = azurerm_resource_group.this.name
-  location            = azurerm_resource_group.this.location
-
-  administrator_login = each.value.administrator_login
-
-  administrator_password = random_password.postgresql_server[each.key].result
-
-  administrator_password_wo = (
-    each.value.administrator_password_wo != null
-  ) ? try(random_password.postgresql_server_wo[each.key].result, null) : null
-
-  administrator_password_wo_version = (
-    each.value.administrator_password_wo_version != null
-  ) ? each.value.administrator_password_wo_version : null
-
-  version = each.value.version
-
-  zone = each.value.zone != null ? each.value.zone : null
-
-  sku_name = each.value.sku_name
-
-  storage_mb = each.value.storage_mb
-
-  storage_tier = each.value.storage_tier != null ? each.value.storage_tier : null
-
-  public_network_access_enabled = each.value.public_network_access_enabled != null ? each.value.public_network_access_enabled : true
-
-  auto_grow_enabled = each.value.auto_grow_enabled != null ? each.value.auto_grow_enabled : null
-
-  backup_retention_days = each.value.backup_retention_days != null ? each.value.backup_retention_days : 7
-
-  create_mode = each.value.create_mode != null ? each.value.create_mode : "Default"
-
-  geo_redundant_backup_enabled = each.value.geo_redundant_backup_enabled != null ? each.value.geo_redundant_backup_enabled : null
-
-  authentication {
-    password_auth_enabled         = each.value.password_auth_enabled != null ? each.value.password_auth_enabled : true
-    active_directory_auth_enabled = each.value.active_directory_auth_enabled != null ? each.value.active_directory_auth_enabled : false
-    tenant_id                     = each.value.active_directory_auth_enabled != null ? data.azurerm_client_config.current.tenant_id : null
-  }
-
-  dynamic "identity" {
-    for_each = each.value.identity != null ? [1] : []
-
-    content {
-      type = each.value.identity.type
-
-      identity_ids = each.value.identity.type == "UserAssigned" ? (
-        each.value.identity.identity_ids != null ? each.value.identity.identity_ids : [azurerm_user_assigned_identity.pg[each.key].id]
-      ) : []
-    }
-  }
-
-  dynamic "high_availability" {
-    for_each = each.value.high_availability != null ? [1] : []
-
-    content {
-      mode                      = each.value.high_availability.mode
-      standby_availability_zone = each.value.high_availability.standby_availability_zone != null ? each.value.high_availability.standby_availability_zone : null
-    }
-  }
-
-  tags = merge(
-    local.common_tags,
-    each.value.tags != null ? each.value.tags : {}
-  )
-
-  depends_on = [random_password.postgresql_server, random_password.postgresql_server_wo]
-}
-
-resource "azurerm_key_vault_secret" "postgres_password" {
-  for_each = var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {}
-
-  name         = "${var.project_name}-${each.key}-${var.environment}-${local.location_abbreviation}-password"
-  value        = random_password.postgresql_server[each.key].result
-  key_vault_id = each.value.key_vault_id != null ? each.value.key_vault_id : azurerm_key_vault.this[each.value.key_vault_key].id
-
-  depends_on = [azurerm_postgresql_flexible_server.this]
-}
-
 resource "azurerm_user_assigned_identity" "pg" {
   for_each = {
-    for k, v in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} :
+    for k, v in local.postgresql_flexible_servers :
     k => v if try(v.identity.type == "UserAssigned" && v.identity.identity_ids == null, false)
   }
 
   name                = "${var.project_name}-${each.key}-pg-uami-${var.environment}"
-  resource_group_name = azurerm_resource_group.this.name
-  location            = azurerm_resource_group.this.location
+  resource_group_name = coalesce(each.value.resource_group_name, azurerm_resource_group.this.name)
+  location            = coalesce(each.value.location, azurerm_resource_group.this.location)
+
+  tags = merge(local.common_tags, coalesce(each.value.tags, {}))
 }
 
+resource "azurerm_postgresql_flexible_server" "this" {
+  for_each = local.postgresql_primary_servers
 
-# resource "azurerm_private_endpoint" "postgres" {
-#   for_each = {
-#     for k, v in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} :
-#     k => v if(v.subnet_key != null || v.subnet_id != null) && local.postgresql_private_endpoint_subnet_ids[k] != null
-#   }
+  name                = local.postgresql_server_names[each.key]
+  resource_group_name = coalesce(each.value.resource_group_name, azurerm_resource_group.this.name)
+  location            = coalesce(each.value.location, azurerm_resource_group.this.location)
 
-#   name                          = "${azurerm_postgresql_flexible_server.this[each.key].name}-pe"
-#   resource_group_name           = azurerm_resource_group.this.name
-#   location                      = azurerm_resource_group.this.location
-#   subnet_id                     = local.postgresql_private_endpoint_subnet_ids[each.key]
-#   custom_network_interface_name = "${azurerm_postgresql_flexible_server.this[each.key].name}-pe-nic"
+  administrator_login               = each.value.administrator_login
+  administrator_password            = each.value.administrator_password_wo == null ? random_password.postgresql_server[each.key].result : null
+  administrator_password_wo         = each.value.administrator_password_wo != null ? random_password.postgresql_server_wo[each.key].result : null
+  administrator_password_wo_version = each.value.administrator_password_wo != null ? coalesce(each.value.administrator_password_wo_version, 1) : null
 
-#   private_service_connection {
-#     name                           = "${azurerm_postgresql_flexible_server.this[each.key].name}-psc"
-#     private_connection_resource_id = azurerm_postgresql_flexible_server.this[each.key].id
-#     subresource_names              = ["postgresqlServer"]
-#     is_manual_connection           = false
-#   }
+  version      = each.value.version
+  sku_name     = each.value.sku_name
+  zone         = each.value.zone
+  storage_mb   = each.value.storage_mb
+  storage_tier = each.value.storage_tier
 
-#   private_dns_zone_group {
-#     name = "${each.key}-dns-zone-group"
-#     private_dns_zone_ids = [
-#       each.value.subnet_key != null ? data.azurerm_private_dns_zone.postgres[0].id : null
-#     ]
-#   }
+  create_mode                       = each.value.create_mode
+  source_server_id                  = each.value.source_server_id
+  point_in_time_restore_time_in_utc = each.value.point_in_time_restore_time_in_utc
 
-#   tags = local.common_tags
-# }
+  # VNet integration (private access) versus public access
+  delegated_subnet_id = (
+    each.value.delegated_subnet_key != null ? local.subnet_ids[each.value.delegated_subnet_key] : each.value.delegated_subnet_id
+  )
+  private_dns_zone_id = (
+    each.value.delegated_subnet_key != null || each.value.delegated_subnet_id != null
+    ) ? (
+    each.value.private_dns_zone_key != null ? local.private_dns_zone_ids[each.value.private_dns_zone_key] : each.value.private_dns_zone_id
+  ) : null
+  public_network_access_enabled = (
+    each.value.delegated_subnet_key != null || each.value.delegated_subnet_id != null
+  ) ? false : each.value.public_network_access_enabled
 
-# data "azurerm_virtual_network" "postgres_vnet" {
-#   count = length([
-#     for k, v in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} :
-#     k if v.subnet_id != null && local.postgresql_private_endpoint_subnet_ids[k] != null
-#   ]) > 0 && var.vnet != null ? 1 : 0
+  auto_grow_enabled            = each.value.auto_grow_enabled
+  backup_retention_days        = each.value.backup_retention_days
+  geo_redundant_backup_enabled = each.value.geo_redundant_backup_enabled
 
-#   name = split("/", local.postgresql_private_endpoint_subnet_ids[values([
-#     for k, v in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} :
-#     k if v.subnet_id != null && local.postgresql_private_endpoint_subnet_ids[k] != null
-#   ])[0]])[4]
-#   resource_group_name = split("/", local.postgresql_private_endpoint_subnet_ids[values([
-#     for k, v in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} :
-#     k if v.subnet_id != null && local.postgresql_private_endpoint_subnet_ids[k] != null
-#   ])[0]])[3]
-# }
+  authentication {
+    password_auth_enabled         = each.value.password_auth_enabled
+    active_directory_auth_enabled = each.value.active_directory_auth_enabled
+    tenant_id                     = each.value.active_directory_auth_enabled ? data.azurerm_client_config.current.tenant_id : null
+  }
 
-# resource "azurerm_private_dns_zone_virtual_network_link" "postgres" {
-#   count = length([
-#     for k, v in var.postgresql_flexible_servers != null ? var.postgresql_flexible_servers : {} :
-#     k if(v.subnet_key != null || v.subnet_id != null) && local.postgresql_private_endpoint_subnet_ids[k] != null
-#   ]) > 0 && var.vnet != null ? 1 : 0
+  dynamic "identity" {
+    for_each = each.value.identity != null ? [each.value.identity] : []
 
-#   name                  = "${var.project_name}-${var.environment}-postgres-vnet-link"
-#   resource_group_name   = data.azurerm_private_dns_zone.postgres[0].resource_group_name # For some reason, the vnet link should be in the private DNS zone RG and not in the RG of the VNET. Go figure...
-#   private_dns_zone_name = data.azurerm_private_dns_zone.postgres[0].name
-#   virtual_network_id    = azurerm_virtual_network.this[0].id != null ? azurerm_virtual_network.this[0].id : data.azurerm_virtual_network.postgres_vnet[0].id
-#   registration_enabled  = false
+    content {
+      type = identity.value.type
+      identity_ids = identity.value.type == "UserAssigned" ? (
+        identity.value.identity_ids != null ? identity.value.identity_ids : [azurerm_user_assigned_identity.pg[each.key].id]
+      ) : null
+    }
+  }
 
-#   tags = local.common_tags
-# }
+  dynamic "high_availability" {
+    for_each = each.value.high_availability != null ? [each.value.high_availability] : []
 
-# PostgreSQL Flexible Database resources
+    content {
+      mode                      = high_availability.value.mode
+      standby_availability_zone = high_availability.value.standby_availability_zone
+    }
+  }
+
+  dynamic "maintenance_window" {
+    for_each = each.value.maintenance_window != null ? [each.value.maintenance_window] : []
+
+    content {
+      day_of_week  = maintenance_window.value.day_of_week
+      start_hour   = maintenance_window.value.start_hour
+      start_minute = maintenance_window.value.start_minute
+    }
+  }
+
+  tags = merge(local.common_tags, coalesce(each.value.tags, {}))
+}
+
+resource "azurerm_postgresql_flexible_server" "replica" {
+  for_each = local.postgresql_replica_servers
+
+  name                = local.postgresql_server_names[each.key]
+  resource_group_name = coalesce(each.value.resource_group_name, azurerm_resource_group.this.name)
+  location            = coalesce(each.value.location, azurerm_resource_group.this.location)
+
+  # Login and password are inherited from the source server
+  create_mode = "Replica"
+  source_server_id = (
+    each.value.source_server_key != null ? azurerm_postgresql_flexible_server.this[each.value.source_server_key].id : each.value.source_server_id
+  )
+
+  version      = each.value.version
+  sku_name     = each.value.sku_name
+  zone         = each.value.zone
+  storage_mb   = each.value.storage_mb
+  storage_tier = each.value.storage_tier
+
+  delegated_subnet_id = (
+    each.value.delegated_subnet_key != null ? local.subnet_ids[each.value.delegated_subnet_key] : each.value.delegated_subnet_id
+  )
+  private_dns_zone_id = (
+    each.value.delegated_subnet_key != null || each.value.delegated_subnet_id != null
+    ) ? (
+    each.value.private_dns_zone_key != null ? local.private_dns_zone_ids[each.value.private_dns_zone_key] : each.value.private_dns_zone_id
+  ) : null
+  public_network_access_enabled = (
+    each.value.delegated_subnet_key != null || each.value.delegated_subnet_id != null
+  ) ? false : each.value.public_network_access_enabled
+
+  auto_grow_enabled            = each.value.auto_grow_enabled
+  backup_retention_days        = each.value.backup_retention_days
+  geo_redundant_backup_enabled = each.value.geo_redundant_backup_enabled
+
+  authentication {
+    password_auth_enabled         = each.value.password_auth_enabled
+    active_directory_auth_enabled = each.value.active_directory_auth_enabled
+    tenant_id                     = each.value.active_directory_auth_enabled ? data.azurerm_client_config.current.tenant_id : null
+  }
+
+  dynamic "identity" {
+    for_each = each.value.identity != null ? [each.value.identity] : []
+
+    content {
+      type = identity.value.type
+      identity_ids = identity.value.type == "UserAssigned" ? (
+        identity.value.identity_ids != null ? identity.value.identity_ids : [azurerm_user_assigned_identity.pg[each.key].id]
+      ) : null
+    }
+  }
+
+  dynamic "maintenance_window" {
+    for_each = each.value.maintenance_window != null ? [each.value.maintenance_window] : []
+
+    content {
+      day_of_week  = maintenance_window.value.day_of_week
+      start_hour   = maintenance_window.value.start_hour
+      start_minute = maintenance_window.value.start_minute
+    }
+  }
+
+  tags = merge(local.common_tags, coalesce(each.value.tags, {}))
+}
+
+resource "azurerm_key_vault_secret" "postgres_password" {
+  for_each = local.postgresql_primary_servers
+
+  name         = each.value.administrator_password_secret_name != null ? each.value.administrator_password_secret_name : "${local.postgresql_server_names[each.key]}-password"
+  value        = local.postgresql_admin_passwords[each.key]
+  key_vault_id = each.value.key_vault_key != null ? local.key_vault_ids[each.value.key_vault_key] : each.value.key_vault_id
+
+  tags = local.common_tags
+
+  # Data-plane writes and deletes need RBAC on the vault; keep the role
+  # assignments alive until the secret is gone on destroy.
+  depends_on = [
+    azurerm_postgresql_flexible_server.this,
+    azurerm_role_assignment.key_vault,
+    azurerm_role_assignment.key_vault_provider_access,
+  ]
+}
+
+resource "azurerm_private_endpoint" "postgres" {
+  for_each = local.postgresql_private_endpoints
+
+  name                          = "${local.postgresql_server_names[each.key]}-pe"
+  resource_group_name           = coalesce(each.value.resource_group_name, azurerm_resource_group.this.name)
+  location                      = coalesce(each.value.location, azurerm_resource_group.this.location)
+  subnet_id                     = each.value.subnet_key != null ? local.subnet_ids[each.value.subnet_key] : each.value.subnet_id
+  custom_network_interface_name = "${local.postgresql_server_names[each.key]}-pe-nic"
+
+  private_service_connection {
+    name                           = "${local.postgresql_server_names[each.key]}-psc"
+    private_connection_resource_id = local.postgresql_server_ids[each.key]
+    subresource_names              = ["postgresqlServer"]
+    is_manual_connection           = false
+  }
+
+  dynamic "private_dns_zone_group" {
+    for_each = each.value.private_dns_zone_key != null || each.value.private_dns_zone_id != null ? [1] : []
+
+    content {
+      name = "${each.key}-dns-zone-group"
+      private_dns_zone_ids = [
+        each.value.private_dns_zone_key != null ? local.private_dns_zone_ids[each.value.private_dns_zone_key] : each.value.private_dns_zone_id
+      ]
+    }
+  }
+
+  tags = merge(local.common_tags, coalesce(each.value.tags, {}))
+}
+
 resource "azurerm_postgresql_flexible_server_database" "this" {
   for_each = local.postgresql_databases
 
   name      = each.value.database_details.name != null ? each.value.database_details.name : each.value.database
   charset   = each.value.database_details.charset
   collation = each.value.database_details.collation
-  server_id = azurerm_postgresql_flexible_server.this[each.value.server].id
+  server_id = local.postgresql_server_ids[each.value.server]
 }
 
-# PostgreSQL Flexible Server Firewall Rules
 resource "azurerm_postgresql_flexible_server_firewall_rule" "this" {
-  for_each = {
-    for item in local.postgresql_firewall_rules : "${item.server}-${item.rule_key}" => item
-  }
+  for_each = local.postgresql_firewall_rules
 
-  name             = each.value.rule.name != null ? each.value.rule.name : "${replace(each.value.rule_key, "\\.", "_")}"
-  server_id        = azurerm_postgresql_flexible_server.this[each.value.server].id
-  start_ip_address = each.value.rule.start_ip_address
-  end_ip_address   = each.value.rule.end_ip_address
+  name             = each.value.name
+  server_id        = local.postgresql_server_ids[each.value.server]
+  start_ip_address = each.value.start_ip_address
+  end_ip_address   = each.value.end_ip_address
 }
 
-# PostgreSQL Flexible Server Firewall Rules for Web Apps
 resource "azurerm_postgresql_flexible_server_firewall_rule" "linux_webapp" {
   for_each = local.postgresql_webapp_firewall_rule_map
 
-  name             = each.key
-  server_id        = azurerm_postgresql_flexible_server.this[each.value.postgresql_key].id
+  name             = "allow-webapp-${each.value.webapp_key}-${replace(each.value.ip, ".", "-")}"
+  server_id        = local.postgresql_server_ids[each.value.postgresql_key]
   start_ip_address = each.value.ip
   end_ip_address   = each.value.ip
 
   depends_on = [azurerm_linux_web_app.this]
 }
 
-# PostgreSQL Monitoring Diagnostic Settings
 resource "azurerm_monitor_diagnostic_setting" "postgresql_diagnostic" {
   for_each = local.postgresql_diagnostic_settings
 
   name               = each.value.name != null ? each.value.name : "${var.project_name}-${each.value.server}-${var.environment}-${local.location_abbreviation}-${each.value.key}-diagnostic"
-  target_resource_id = azurerm_postgresql_flexible_server.this[each.value.server].id
+  target_resource_id = local.postgresql_server_ids[each.value.server]
 
-  log_analytics_workspace_id     = coalesce(each.value.log_analytics_workspace_id, null)
+  log_analytics_workspace_id     = each.value.log_analytics_workspace_key != null ? local.log_analytics_workspace_ids[each.value.log_analytics_workspace_key] : each.value.log_analytics_workspace_id
   storage_account_id             = each.value.storage_account_id
   eventhub_name                  = each.value.eventhub_namespace
   eventhub_authorization_rule_id = each.value.eventhub_authorization_rule_id
 
   dynamic "enabled_log" {
-    for_each = {
-      for cat, enabled in each.value.log_categories :
-      cat => enabled
-      if enabled == true && cat != "AllMetrics"
-    }
+    for_each = { for cat, enabled in each.value.log_categories : cat => enabled if enabled == true && cat != "AllMetrics" }
     content {
       category = enabled_log.key
     }
   }
 
   dynamic "enabled_metric" {
-    for_each = try(each.value.log_categories.AllMetrics, false) ? ["AllMetrics"] : []
+    for_each = try(each.value.log_categories.AllMetrics, false) == true ? ["AllMetrics"] : []
     content {
       category = enabled_metric.value
     }
   }
-
-  depends_on = [azurerm_postgresql_flexible_server.this]
 }
