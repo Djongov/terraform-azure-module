@@ -1,8 +1,8 @@
-subscription_id = "e4d67155-530a-4254-a492-5075eb5133dc"
+subscription_id = "1dc976fb-d7f9-4745-a365-93183a504b22"
 environment     = "dev"
-location = "westeurope"
-project_name = "test"
+location        = "westeurope"
+project_name    = "test"
 common_tags = {
-  "owner" = "John Doe"
+  "owner"       = "John Doe"
   "cost_center" = "IT"
 }

@@ -1,21 +1,21 @@
 terraform {
-  required_version = ">= 1.10.5"
+  required_version = ">= 1.11"
   required_providers {
     azurerm = {
       source  = "hashicorp/azurerm"
-      version = "= 4.66.0"
+      version = "= 5.16.0"
     }
     azuread = {
       source  = "hashicorp/azuread"
-      version = "= 3.4.0"
+      version = "= 3.10.0"
     }
     random = {
       source  = "hashicorp/random"
-      version = "= 3.5.1"
+      version = "= 3.9.1"
     }
     time = {
       source  = "hashicorp/time"
-      version = "= 0.13.1"
+      version = "= 0.14.2"
     }
   }
 }

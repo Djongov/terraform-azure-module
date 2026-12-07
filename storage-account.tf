@@ -59,7 +59,7 @@ resource "azurerm_storage_account" "this" {
   account_kind                    = each.value.account_kind != null ? each.value.account_kind : null # StorageV2 is the default kind of storage account. Making StorageV1 into v2 will not force new resource but will upgrade existing storage to v2
   account_tier                    = each.value.account_tier != null ? each.value.account_tier : "Standard"
   account_replication_type        = each.value.account_replication_type != null ? each.value.account_replication_type : "LRS"
-  access_tier                     = each.value.account_kind != null ? each.value.account_kind : null
+  access_tier                     = each.value.access_tier != null ? each.value.access_tier : null
   allow_nested_items_to_be_public = each.value.allow_nested_items_to_be_public != null ? each.value.allow_nested_items_to_be_public : null
 
   tags = merge(
@@ -120,8 +120,8 @@ resource "azurerm_storage_table" "this" {
     if local.flattened_tables != null
   }
 
-  name                 = each.value.name
-  storage_account_name = azurerm_storage_account.this[each.value.storage_account].name
+  name               = each.value.name
+  storage_account_id = azurerm_storage_account.this[each.value.storage_account].id
 }
 
 resource "azurerm_private_endpoint" "storage" {

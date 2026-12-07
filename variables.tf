@@ -363,7 +363,6 @@ variable "web_apps" {
           node_version        = optional(string)
           python_version      = optional(string)
           dotnet_version      = optional(string)
-          ruby_version        = optional(string)
           dotnet_core_version = optional(string)
           # If mounting an image from a container registry
           docker_image_name     = optional(string)

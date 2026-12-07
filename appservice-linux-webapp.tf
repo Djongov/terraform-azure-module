@@ -199,7 +199,6 @@ resource "azurerm_linux_web_app" "this" {
       node_version        = lookup(each.value.application_stack, "node_version", null)
       python_version      = lookup(each.value.application_stack, "python_version", null)
       dotnet_version      = lookup(each.value.application_stack, "dotnet_version", null)
-      ruby_version        = lookup(each.value.application_stack, "ruby_version", null)
       docker_image_name   = lookup(each.value.application_stack, "docker_image_name", null)
       docker_registry_url = lookup(each.value.application_stack, "docker_registry_url", null)
     }
@@ -505,7 +504,7 @@ resource "azurerm_role_assignment" "webapp_kv_app_settings_access" {
   role_definition_name = "Key Vault Secrets User"
   principal_id         = azurerm_linux_web_app.this[each.value.app_name].identity[0].principal_id
 
-  description          = "Granted by module terraform-azure-module for app settings reference to key vault secrets in web app ${var.project_name}-${each.value.app_name}"
+  description = "Granted by module terraform-azure-module for app settings reference to key vault secrets in web app ${var.project_name}-${each.value.app_name}"
 
   depends_on = [azurerm_linux_web_app.this]
 }

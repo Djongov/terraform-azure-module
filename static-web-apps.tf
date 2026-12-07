@@ -32,7 +32,7 @@ resource "azurerm_static_web_app" "this" {
     for_each = each.value.identity != null ? [each.value.identity] : []
     content {
       type         = identity.value.type
-      identity_ids = identity.value.identity_ids != null ? identity.value.identity_ids : null
+      identity_ids = identity.value.user_assigned_identity_id != null ? [identity.value.user_assigned_identity_id] : null
     }
   }
 
